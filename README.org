@@ -1,0 +1,10 @@
+#+title: autolith-protocol
+
+Autolith-protocol is a Common Lisp library for the native client-server
+protocol of [[https://github.com/lambda-symbolics/autolith][Autolith]]. Clients use the protocol to talk to an Autolith world
+server over one loopback connection.
+
+The implementation is currently part of the Autolith repository. It moves
+to this repository together with version 2 of the protocol.
+
+The license is [[file:LICENSE.lisp][COLL-Attribution]].
