@@ -1,0 +1,56 @@
+name: Native checks
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+        sbcl:
+          - version: '2.6.10'
+            commit: ee8952af37ab5a2a2408e7bddd966f2a903ffe9d
+          - version: '2.6.11'
+            commit: deb779f4c2a8997a4d7aae4882e95cb90a718215
+    name: ${{ matrix.os }} / SBCL ${{ matrix.sbcl.version }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Install a bootstrap compiler
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            test "$(uname -m)" = x86_64
+            sudo apt-get update -qq
+            sudo apt-get install -y sbcl
+          else
+            test "$(uname -m)" = arm64
+            brew install sbcl
+          fi
+      - name: Build the selected runtime
+        env:
+          SBCL_VERSION: ${{ matrix.sbcl.version }}
+          SBCL_COMMIT: ${{ matrix.sbcl.commit }}
+        run: |
+          cd "$RUNNER_TEMP"
+          git clone --depth 1 --branch "sbcl-$SBCL_VERSION" https://github.com/sbcl/sbcl.git runtime
+          cd runtime
+          test "$(git rev-parse HEAD)" = "$SBCL_COMMIT"
+          SBCL_BUILDING_RELEASE_FROM=HEAD sh make.sh --prefix="$RUNNER_TEMP/sbcl" --with-sb-thread >build.log 2>&1 || { tail -100 build.log; exit 1; }
+          sh install.sh
+          test "$("$RUNNER_TEMP/sbcl/bin/sbcl" --version)" = "SBCL $SBCL_VERSION"
+      - name: Load the library and run the test system
+        run: |
+          "$RUNNER_TEMP/sbcl/bin/sbcl" --no-userinit --no-sysinit --non-interactive \
+            --eval '(require :asdf)' \
+            --eval '(asdf:load-asd (truename "autolith-protocol.asd"))' \
+            --eval '(asdf:test-system "autolith-protocol")'
