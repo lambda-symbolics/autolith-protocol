@@ -1,35 +1,99 @@
 #+title: autolith-protocol
 #+options: toc:nil num:nil ^:nil
 
-Autolith-protocol is a Common Lisp library for the native client-server
-protocol of [[https://github.com/lambda-symbolics/autolith][Autolith]]. Clients use the protocol to talk to an Autolith world
-server over one loopback connection.
-
-The implementation is currently part of the Autolith repository. It moves
-to this repository together with version 2 of the protocol.
-
-The license is [[file:LICENSE.lisp][COLL-Attribution]].
+Autolith-protocol is a Common Lisp library for version 2 of the native
+protocol of [[https://github.com/lambda-symbolics/autolith][Autolith]]. A client and a world server exchange requests,
+replies and events over one TCP connection on the loopback interface.
 
 * Load the library
 
-Clone this repository into a directory that ASDF searches. In SBCL, load
-the package and run the empty test suite:
+Install SBCL and Quicklisp. From the root of this repository, install the
+dependencies and start SBCL:
 
-#+BEGIN_SRC lisp
+#+begin_src sh
+./script/bootstrap
+sbcl --load .qlot/setup.lisp
+#+end_src
+
+At the Lisp prompt, load the system:
+
+#+begin_src lisp
 (require :asdf)
+(asdf:load-asd (truename "autolith-protocol.asd"))
 (asdf:load-system "autolith-protocol")
-(asdf:test-system "autolith-protocol")
-#+END_SRC
+#+end_src
+
+* Watch a channel
+
+Use the port from the endpoint record of a running world server. Pass the
+channel ID and incarnation from the reply to =:open=. When you call
+=world-mux-connect=, the client sends =:hello= with =:versions (2)=.
+
+#+begin_src lisp
+(defun watch-channel (port channel-id incarnation)
+  "Print the initial state and subsequent state events until you press Enter."
+  (let ((connection (autolith-protocol:world-mux-connect
+                     (list :host "127.0.0.1" :port port))))
+    (unwind-protect
+         (multiple-value-bind (route cut)
+             (autolith-protocol:world-mux-subscribe
+              connection :channel-id channel-id
+                         :topics '(:state)
+                         :fields (list :incarnation incarnation :watches-p t)
+                         :event-function #'print)
+           (unwind-protect
+                (progn (print cut) (read-line))
+             (autolith-protocol:world-mux-unsubscribe route)))
+      (autolith-protocol:world-mux-close connection))))
+#+end_src
+
+The first return value of =world-mux-subscribe= is the route for the
+subscription. The second is the cut, a record of the state at the point
+where the subscription starts. The client calls the event function once
+per matching event.
+
+* Host a server
+
+Create a server with =world-mux-server-create=. Pass the host object and
+supply the server identity in =:identity=. For each TCP connection that
+you accept, pass the server and the socket to =world-mux-accept=.
+
+Define methods for your host class:
+
+- Return the application version from =world-host-version=.
+- Return a fresh principal for each connection from =world-host-principal=.
+- Create one ledger per host with =world-operation-ledger-create= and a
+  fresh nonce string. Return it from =world-server-operation-ledger=.
+- Allocate session resources in =world-host-open-session=. Release them
+  in =world-host-close-session=.
+- The library checks the negotiated capabilities before it calls
+  =world-host-subscribe= for a channel. In this method, register the route
+  for world or channel events. Use =world-mux-route-commit= to publish
+  the cut and specify how to clean up the subscription.
+- In =world-host-dispatch=, handle application requests. Return the result,
+  an optional function to call after the reply and
+  a flag that is true if the reply closes the connection.
+  Use =world-mux-reject= to report
+  an application error to the client.
+
+For local diagnostics, set =*world-mux-failure-reporter*= to a function
+that accepts a context string and a condition.
 
 * Checks
 
-Install Quicklisp in =~/quicklisp/=, then run:
+In SBCL, run the tests for the operation ledger, request errors and
+Unicode frames:
 
-#+BEGIN_SRC sh
-./script/bootstrap
+#+begin_src lisp
+(asdf:test-system "autolith-protocol")
+#+end_src
+
+From the repository root, run the tests and check the source with cheque:
+
+#+begin_src sh
 ./script/check
-#+END_SRC
+#+end_src
 
-Use =./script/check= to run the tests and check the source with
-[[https://github.com/lambda-symbolics/cheque][cheque]]. Use =./script/check --fix= to apply automatic fixes without
-running the tests.
+* License
+
+The license is [[file:LICENSE.lisp][COLL-Attribution]].
