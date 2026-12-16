@@ -1,5 +1,5 @@
 (defpackage #:autolith-protocol
-  (:documentation "The native client-server protocol of Autolith.")
+  (:documentation "A Common Lisp library for the native client-server protocol of Autolith.")
   (:use #:cl)
   (:export
    #:*application-client-methods*
@@ -19,8 +19,6 @@
    #:*world-operation-scope-limit*
    #:channel-subscription
    #:channel-subscription--check-open
-   #:channel-subscription--close
-   #:channel-subscription--prepare
    #:channel-subscription-attach
    #:channel-subscription-attachment-lock
    #:channel-subscription-attachment-ready
@@ -65,30 +63,14 @@
    #:world-host-principal
    #:world-host-subscribe
    #:world-host-version
-   #:world-mux--client-reader
-   #:world-mux--connect-socket
-   #:world-mux--delivery-loop
-   #:world-mux--dispatch-server
-   #:world-mux--finish-io
-   #:world-mux--flush-item
    #:world-mux--method-policy
    #:world-mux--output-item
    #:world-mux--public-error
    #:world-mux--queue-add
-   #:world-mux--queue-delivery
    #:world-mux--queue-pop
-   #:world-mux--queue-server-request
-   #:world-mux--read-stream-prefix
    #:world-mux--record-p
-   #:world-mux--request-id
    #:world-mux--retire-locked
    #:world-mux--route-event
-   #:world-mux--run-server-request
-   #:world-mux--server-hello
-   #:world-mux--server-read
-   #:world-mux--settle-server
-   #:world-mux--socket-stream
-   #:world-mux--stop
    #:world-mux-accept
    #:world-mux-await-call
    #:world-mux-await-closed

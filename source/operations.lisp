@@ -55,7 +55,7 @@
 
 (-> world-operation-ledger-create (string) world-operation-ledger)
 (defun world-operation-ledger-create (nonce)
-  "Create a ledger with a fresh host-supplied NONCE for scope identifiers."
+  "Return a ledger that uses NONCE to form scope identifiers."
   (world-operation-ledger--make :nonce nonce))
 
 (-> world-operation-ledger-scope

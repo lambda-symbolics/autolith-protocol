@@ -15,13 +15,15 @@
   (:documentation "Return the resources for a negotiated connection."))
 
 (defgeneric world-host-close-session (host session)
-  (:documentation "Release SESSION after the connection closes."))
+  (:documentation "Release the resources of SESSION on HOST."))
 
 (defgeneric world-host-subscribe (host route fields &key channel incarnation epoch cursor)
-  (:documentation "Install the subscription cut and cleanup callbacks on ROUTE."))
+  (:documentation "Install the subscription cut and cleanup callbacks on ROUTE.
+CHANNEL is NIL for world events. Commit ROUTE with WORLD-MUX-ROUTE-COMMIT."))
 
 (defgeneric world-host-dispatch (host method fields &key connection request-id route handle session)
-  (:documentation "Return the result, optional post-reply action and terminal flag for METHOD."))
+  (:documentation "Return the result of METHOD and an optional action to run after the reply.
+The third value is true if the reply closes the connection."))
 
 
 ;;;; -- World Mux Server --
@@ -283,6 +285,25 @@ Retire ROUTE if the event cannot be encoded or queued."
       (loop until (world-mux-route-close-reason route) do (world-mux--wait connection)))
     (world-mux--release-route route (world-mux-route-cleanup-function route))))
 
+(-> world-mux--check-channel-subscription (t list) null)
+(defun world-mux--check-channel-subscription (route fields)
+  "Require negotiated dialog and evaluator capabilities for the requested grants."
+  (let* ((topics       (world-mux-route-topics route))
+         (capabilities (world-mux-connection-capabilities (world-mux-route-connection route)))
+         (interactions (intersection topics *application-interaction-topics*)))
+    (when (and (getf fields :sources-p) (not (member ':transcript-sources capabilities)))
+      (world-mux-reject ':permission-denied "Negotiate transcript sources before requesting them."))
+    (when (and interactions (not (subsetp *application-interaction-topics* topics)))
+      (world-mux-reject ':invalid-arguments "Subscribe to opened, updated and settled interaction topics together."))
+    (when (and (getf fields :approves-p) (not (member ':approvals capabilities)))
+      (world-mux-reject ':permission-denied "Negotiate approvals before requesting them."))
+    (when (and interactions (not (intersection capabilities '(:approvals :debugger))))
+      (world-mux-reject ':permission-denied "Negotiate an interaction capability first."))
+    (when (and (or (getf fields :evaluates-p) (intersection topics '(:evaluation :evaluation-cancelled)))
+               (not (member ':evaluation capabilities)))
+      (world-mux-reject ':permission-denied "Negotiate evaluation before requesting it.")))
+  nil)
+
 (-> world-mux--subscribe-server (world-mux-connection integer list) null)
 (defun world-mux--subscribe-server (connection identifier fields)
   "Reserve a route, then let its producer publish the subscription cut."
@@ -320,6 +341,8 @@ Retire ROUTE if the event cannot be encoded or queued."
               (gethash name (world-mux-connection-routes connection)) route))
       (unwind-protect
            (progn
+             (when channel
+               (world-mux--check-channel-subscription route fields))
              (world-host-subscribe host route fields :channel     channel
                                                      :incarnation incarnation
                                                      :epoch       epoch
