@@ -3,6 +3,10 @@
 (defun run-tests ()
   "Run every autolith-protocol regression test."
   (setf *test-count* 0)
+  (test-assert (handler-case (autolith-protocol:world-frame-decode (make-array 0 :element-type '(unsigned-byte 8)))
+                 (autolith-protocol:world-frame-error (condition)
+                   (eq ':frame (autolith-protocol:world-terminal-error-operation condition))))
+               "Identify the failed operation on malformed frames.")
   (let* ((ledger (autolith-protocol:world-operation-ledger-create "session"))
          (scope  (autolith-protocol:world-operation-ledger-scope ledger))
          (id     (format nil "~A:1" scope)))

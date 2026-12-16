@@ -20,7 +20,12 @@
   (:documentation "A failure in a native protocol operation."))
 
 (define-condition world-terminal-error (world-protocol-error)
-  ()
+  ((operation  :initarg :operation :initform nil :reader world-terminal-error-operation
+               :documentation "The operation that failed.")
+   (session-id :initarg :session-id :initform nil :reader world-terminal-error-session-id
+               :documentation "The associated channel, if known.")
+   (cause      :initarg :cause :initform nil :reader world-terminal-error-cause
+               :documentation "The underlying transport failure, if available."))
   (:documentation "A failure opening or communicating with the world endpoint."))
 
 (define-condition world-mux-request-error (world-protocol-error)

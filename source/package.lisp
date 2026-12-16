@@ -181,7 +181,10 @@
    #:world-protocol-error
    #:world-protocol-error-message
    #:world-server-operation-ledger
-   #:world-terminal-error)
+   #:world-terminal-error
+   #:world-terminal-error-operation
+   #:world-terminal-error-session-id
+   #:world-terminal-error-cause)
   (:import-from #:alexandria #:if-let #:when-let #:proper-list-p)
   (:import-from #:argo #:json-false #:json-false-p)
   (:import-from #:bordeaux-threads
