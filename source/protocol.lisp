@@ -141,6 +141,7 @@ optional policy plist. Policies are independent of mutation and table membership
     (:evaluated (:evaluation :succeeded-p :text) (:sections :subscription-id) nil (:lane :control :server-control-p t))
     (:onboarding-state () (:subscription-id))
     (:onboarding-record (:lessons :status) (:subscription-id) t)
+    (:user-operation (:source) (:status :text :subscription-id) t)
     (:answer-interaction (:interaction-id :revision :action) (:value :subscription-id) t
      (:lane :control :server-control-p t :ledger-control-p t :sensitive-p t)))
   "Channel method declarations in the same format as *WORLD-MUX-WORLD-METHODS*.")
