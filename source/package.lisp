@@ -27,16 +27,21 @@
    #:channel-subscription-call
    #:channel-subscription-check-prompt-admission
    #:channel-subscription-close
+   #:channel-subscription-closed-p
+   #:channel-subscription-closing-p
    #:channel-subscription-connection
+   #:channel-subscription-connection-id
    #:channel-subscription-event
    #:channel-subscription-fields
    #:channel-subscription-forget
    #:channel-subscription-identifier
    #:channel-subscription-interaction-detail
    #:channel-subscription-lock
+   #:channel-subscription-operation-id
    #:channel-subscription-prepare-attachment
    #:channel-subscription-present-event
    #:channel-subscription-refresh
+   #:channel-subscription-route
    #:channel-subscription-settlements
    #:channel-subscription-submit
    #:channel-subscription-unavailable
