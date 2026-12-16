@@ -1,0 +1,11 @@
+ql bordeaux-threads 2026-01-01
+ql ironclad 2026-01-01
+ql serapeum 2026-01-01
+ql yason 2026-01-01
+
+git argo https://github.com/lambda-symbolics/argo.git :ref f46d7804d404274c6fbdc7d6c94f70e95573d4d6
+git ls-compat https://github.com/lambda-symbolics/ls-compat.git :ref dd088a1c46a0ecff0adf47055be2cf94a399623c
+git ls-flock https://github.com/lambda-symbolics/ls-flock.git :ref 4c69de24b6da0b5e8749159049abe8424a9a3e7e
+git sexp-config https://github.com/lambda-symbolics/sexp-config.git :ref e32f763ede30334b77426bdefc3351e5fd95a795
+git sexp-store https://github.com/lambda-symbolics/sexp-store.git :ref 8745812c9aa39f41bd938d16ce3debc4125cc6c8
+git structlisp https://github.com/lambda-symbolics/structlisp.git :ref ec25eaeef981c72279fe0352abe1de0e71a0248a

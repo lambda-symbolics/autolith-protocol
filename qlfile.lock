@@ -2,3 +2,43 @@
  (:class qlot/source/dist:source-dist
   :initargs (:distribution "https://beta.quicklisp.org/dist/quicklisp.txt" :%version :latest)
   :version "2026-01-01"))
+("bordeaux-threads" .
+ (:class qlot/source/ql:source-ql
+  :initargs (:%version "2026-01-01")
+  :version "ql-2024-10-12"))
+("ironclad" .
+ (:class qlot/source/ql:source-ql
+  :initargs (:%version "2026-01-01")
+  :version "ql-2024-10-12"))
+("serapeum" .
+ (:class qlot/source/ql:source-ql
+  :initargs (:%version "2026-01-01")
+  :version "ql-2026-01-01"))
+("yason" .
+ (:class qlot/source/ql:source-ql
+  :initargs (:%version "2026-01-01")
+  :version "ql-2025-06-22"))
+("argo" .
+ (:class qlot/source/git:source-git
+  :initargs (:remote-url "https://github.com/lambda-symbolics/argo.git" :ref "f46d7804d404274c6fbdc7d6c94f70e95573d4d6")
+  :version "git-f46d7804d404274c6fbdc7d6c94f70e95573d4d6"))
+("ls-compat" .
+ (:class qlot/source/git:source-git
+  :initargs (:remote-url "https://github.com/lambda-symbolics/ls-compat.git" :ref "dd088a1c46a0ecff0adf47055be2cf94a399623c")
+  :version "git-dd088a1c46a0ecff0adf47055be2cf94a399623c"))
+("ls-flock" .
+ (:class qlot/source/git:source-git
+  :initargs (:remote-url "https://github.com/lambda-symbolics/ls-flock.git" :ref "4c69de24b6da0b5e8749159049abe8424a9a3e7e")
+  :version "git-4c69de24b6da0b5e8749159049abe8424a9a3e7e"))
+("sexp-config" .
+ (:class qlot/source/git:source-git
+  :initargs (:remote-url "https://github.com/lambda-symbolics/sexp-config.git" :ref "e32f763ede30334b77426bdefc3351e5fd95a795")
+  :version "git-e32f763ede30334b77426bdefc3351e5fd95a795"))
+("sexp-store" .
+ (:class qlot/source/git:source-git
+  :initargs (:remote-url "https://github.com/lambda-symbolics/sexp-store.git" :ref "8745812c9aa39f41bd938d16ce3debc4125cc6c8")
+  :version "git-8745812c9aa39f41bd938d16ce3debc4125cc6c8"))
+("structlisp" .
+ (:class qlot/source/git:source-git
+  :initargs (:remote-url "https://github.com/lambda-symbolics/structlisp.git" :ref "ec25eaeef981c72279fe0352abe1de0e71a0248a")
+  :version "git-ec25eaeef981c72279fe0352abe1de0e71a0248a"))

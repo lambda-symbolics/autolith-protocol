@@ -3,10 +3,20 @@
   :author      "Lukáš Hozda"
   :license     "COLL-Attribution"
   :version     "0.1.0"
+  :depends-on  (#:alexandria #:argo #:bordeaux-threads #:ironclad/digest/sha256
+                #:ls-compat #:ls-compat/posix #:sb-bsd-sockets #:serapeum
+                #:sexp-store #:structlisp)
   :serial      t
   :components  ((:module     "source"
                  :serial     t
-                 :components ((:file "package"))))
+                 :components ((:file "package")
+                              (:file "protocol")
+                              (:file "framing")
+                              (:file "operations")
+                              (:file "mux")
+                              (:file "mux-server")
+                              (:file "mux-client")
+                              (:file "subscription"))))
   :in-order-to ((asdf:test-op (asdf:test-op #:autolith-protocol/tests))))
 
 (asdf:defsystem #:autolith-protocol/tests
