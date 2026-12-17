@@ -8,10 +8,7 @@
    #:*world-frame-depth-limit*
    #:*world-frame-octet-limit*
    #:*world-frame-value-limit*
-   #:*world-mux-control-limit*
    #:*world-mux-failure-reporter*
-   #:*world-mux-frame-limit*
-   #:*world-mux-request-limit*
    #:*world-operation-active-limit*
    #:*world-operation-control-reserve*
    #:*world-operation-receipt-byte-limit*
@@ -32,6 +29,8 @@
    #:channel-subscription-connection
    #:channel-subscription-connection-id
    #:channel-subscription-event
+   #:channel-subscription-delivery-error
+   #:channel-subscription-unhandled-event
    #:channel-subscription-fields
    #:channel-subscription-forget
    #:channel-subscription-identifier

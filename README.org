@@ -52,6 +52,33 @@ subscription. The second is the cut, a record of the state at the point
 where the subscription starts. The client calls the event function once
 per matching event.
 
+Frames are buffered in order while a reader or callback is blocked. Queue
+sizes, pending requests, subscriptions and physical connections have no
+transport admission caps. Frame grammar, frame size and identity checks
+apply to the wire data. Operation ledgers retain their admission and
+receipt-cache policies.
+
+Pass =:delivery-error-function= to =world-mux-subscribe= to handle
+presentation errors. The function receives the route, original packet and
+condition. The packet is =(:prepare cut)= for snapshot preparation or the
+complete event envelope for ready and event callbacks. Errors during stream
+prefix restoration are reported through the same function. After an error,
+the client advances the delivery cursor and readiness state and processes
+later deliveries. It does not retry the presentation. If the error handler
+also signals an error, the client reports both errors to the local diagnostic
+function and continues.
+
+Pass =:unhandled-event-function= to receive unrequested event topics and
+unsupported server packets that have well-formed record fields. The function
+receives the original packet on the ordered delivery worker. Unsupported
+server packets are delivered to every active route that has this function.
+Invalid frame data and malformed reply or event envelopes are protocol errors.
+
+Frontends that use =channel-subscription= can specialize
+=channel-subscription-delivery-error= with the subscription, packet and
+condition. They can specialize =channel-subscription-unhandled-event= with
+the subscription and packet. Both default methods return =nil=.
+
 * Host a server
 
 Create a server with =world-mux-server-create=. Pass the host object and
@@ -81,8 +108,8 @@ that accepts a context string and a condition.
 
 * Checks
 
-In SBCL, run the tests for the operation ledger, request errors and
-Unicode frames:
+In SBCL, run the tests for framing, operation ledgers, ordered buffering
+and callback recovery:
 
 #+begin_src lisp
 (asdf:test-system "autolith-protocol")

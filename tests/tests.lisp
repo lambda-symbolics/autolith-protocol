@@ -26,5 +26,8 @@
     (test-assert (equal request (autolith-protocol:world-frame-decode
                                  (autolith-protocol:world-frame-encode request)))
                  "The codec preserves a request with Unicode fields."))
+  (autolith-protocol::protocol-test-buffered-writer)
+  (autolith-protocol::protocol-test-buffered-delivery)
+  (autolith-protocol::protocol-test-delivery-recovery)
   (format t "~&~:D autolith-protocol tests passed.~%" *test-count*)
   nil)

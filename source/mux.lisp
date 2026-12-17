@@ -2,30 +2,15 @@
 
 ;;;; -- Physical World Connections --
 
-(defparameter *world-mux-frame-limit* 256
-  "Normal frames per physical writer, including the frame being flushed.")
-
-(defparameter *world-mux-octet-limit* (* 16 1024 1024)
-  "Normal writer bytes, including the frame being flushed.")
-
-(defparameter *world-mux-control-limit* 64
-  "Extra small reply and retirement frames reserved on a physical writer.")
-
-(defparameter *world-mux-route-limit* 32
-  "Maximum live and retiring routes on a physical connection.")
-
-(defparameter *world-mux-request-limit* 64
-  "Maximum pending requests on a client connection.")
-
 (defstruct world-mux-item
-  "One charged queue entry with optional writer preparation and post-flush actions."
+  "One queue entry with optional writer preparation and post-flush actions."
   payload
   (size 0)
   prepare
   after)
 
 (defstruct world-mux-queue
-  "A bounded FIFO. The caller serializes access, including capacity checks."
+  "A FIFO whose caller serializes access."
   head
   tail
   (frames 0)
@@ -68,6 +53,8 @@
   prepare-function
   ready-function
   event-function
+  delivery-error-function
+  unhandled-event-function
   close-function
   worker)
 
@@ -158,25 +145,21 @@
   (condition-wait (world-mux-connection-changed connection)
                   (world-mux-connection-lock connection)))
 
-(-> world-mux--queue-add (world-mux-queue list &key (:octet-limit integer) (:frame-limit integer)) boolean)
-(defun world-mux--queue-add (queue items &key octet-limit frame-limit)
-  "Append ITEMS atomically if the whole list fits both limits."
-  (let ((frames (length items))
-        (octets (reduce #'+ items :key #'world-mux-item-size)))
-    (when (and (<= (+ (world-mux-queue-frames queue) frames) frame-limit)
-               (<= (+ (world-mux-queue-octets queue) octets) octet-limit))
-      (when items
-        (if (world-mux-queue-tail queue)
-            (setf (rest (world-mux-queue-tail queue)) items)
-            (setf (world-mux-queue-head queue) items))
-        (setf (world-mux-queue-tail queue) (last items))
-        (incf (world-mux-queue-frames queue) frames)
-        (incf (world-mux-queue-octets queue) octets))
-      t)))
+(-> world-mux--queue-add (world-mux-queue list) boolean)
+(defun world-mux--queue-add (queue items)
+  "Append ITEMS atomically and return true."
+  (when items
+    (if (world-mux-queue-tail queue)
+        (setf (rest (world-mux-queue-tail queue)) items)
+        (setf (world-mux-queue-head queue) items))
+    (setf (world-mux-queue-tail queue) (last items))
+    (incf (world-mux-queue-frames queue) (length items))
+    (incf (world-mux-queue-octets queue) (reduce #'+ items :key #'world-mux-item-size)))
+  t)
 
 (-> world-mux--queue-pop (world-mux-queue) (option world-mux-item))
 (defun world-mux--queue-pop (queue)
-  "Remove the front item and release its capacity."
+  "Remove and return the front item."
   (when-let ((item (pop (world-mux-queue-head queue))))
     (unless (world-mux-queue-head queue)
       (setf (world-mux-queue-tail queue) nil))
@@ -191,7 +174,7 @@
     (make-world-mux-item :payload frame :size (length frame) :after after)))
 
 (defgeneric world-mux-route-output-item (route packet)
-  (:documentation "Prepare a charged output item for PACKET on ROUTE."))
+  (:documentation "Prepare an output item for PACKET on ROUTE."))
 
 (defmethod world-mux-route-output-item ((route world-mux-route) packet)
   "Encode ordinary route output directly."
@@ -200,19 +183,13 @@
           (lambda () (unless (world-mux-route-output-failed-p route) item)))
     item))
 
-(-> world-mux--enqueue-output (world-mux-connection list &key (:control-p boolean)) boolean)
-(defun world-mux--enqueue-output (connection items &key control-p)
-  "Admit a whole batch under the connection mutex, optionally using the small-frame reserve."
-  (let* ((reserve (if (and control-p (every (lambda (item) (<= (world-mux-item-size item) 4096)) items))
-                      *world-mux-control-limit*
-                      0))
-         (queue   (world-mux-connection-output connection)))
-    (when (and (not (world-mux-connection-reason connection))
-               (world-mux--queue-add queue items
-                                     :frame-limit (+ *world-mux-frame-limit* reserve)
-                                     :octet-limit (+ *world-mux-octet-limit* (* reserve 4096))))
-      (world-mux--wake connection)
-      t)))
+(-> world-mux--enqueue-output (world-mux-connection list) boolean)
+(defun world-mux--enqueue-output (connection items)
+  "Queue ITEMS under the connection mutex if the connection is open."
+  (unless (world-mux-connection-reason connection)
+    (world-mux--queue-add (world-mux-connection-output connection) items)
+    (world-mux--wake connection)
+    t))
 
 (-> world-mux--stop-locked (world-mux-connection keyword) null)
 (defun world-mux--stop-locked (connection reason)
@@ -223,7 +200,7 @@
     (when (world-mux-connection-server connection)
       (loop for route being the hash-values of (world-mux-connection-routes connection)
             unless (world-mux-route-close-reason route)
-              do (when (member reason '(:disconnected :protocol-error :slow-consumer))
+              do (when (member reason '(:disconnected :protocol-error))
                    (setf (world-mux-route-unexpected-loss-p route) t))
                  (world-mux--finish-route-locked route reason)))
     ; mallet:suppress no-ignore-errors -- the socket may already have failed
@@ -275,7 +252,7 @@
 
 (-> world-mux--flush-item (stream world-mux-item) null)
 (defun world-mux--flush-item (stream item)
-  "Prepare, write and flush the charged FIFO head outside the connection mutex."
+  "Prepare, write and flush the FIFO head outside the connection mutex."
   (let ((prepared (if (world-mux-item-prepare item) (funcall (world-mux-item-prepare item)) item)))
     (when prepared
       (write-sequence (world-mux-item-payload prepared) stream)
@@ -284,7 +261,7 @@
 
 (-> world-mux--write-loop (world-mux-connection) null)
 (defun world-mux--write-loop (connection)
-  "Run the connection writer. Release the slot and byte budget for each frame after flushing it."
+  "Write queued frames in order and release each item after flushing it."
   (let ((queue  (world-mux-connection-output connection))
         (stream (world-mux-connection-stream connection)))
     (handler-case

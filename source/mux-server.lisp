@@ -28,9 +28,6 @@ The third value is true if the reply closes the connection."))
 
 ;;;; -- World Mux Server --
 
-(defparameter *world-mux-connection-limit* 32
-  "Maximum concurrent physical connections per world host.")
-
 (defstruct (world-mux-server (:constructor %world-mux-server-create))
   "The admission gate and registry for accepted connections to a world."
   host
@@ -49,20 +46,14 @@ The third value is true if the reply closes the connection."))
   "Construct a small transport refusal without peer or condition text."
   (list :error (list :code code :message message)))
 
-(-> world-mux--control-method-p (keyword) boolean)
-(defun world-mux--control-method-p (method)
-  "Return true if METHOD is eligible for the server control reserve."
-  (eq t (world-mux--method-policy method ':server-control-p)))
-
 (-> world-mux--send-outcome (world-mux-connection integer list &key (:after (option function)) (:ready-p boolean)) null)
 (defun world-mux--send-outcome (connection identifier outcome &key after ready-p)
   "Queue one response and mark successful hello admission under the same mutex."
   (let ((item (world-mux--output-item (list* :reply :id identifier outcome) after)))
     (with-lock-held ((world-mux-connection-lock connection))
       (unless (world-mux-connection-draining-p connection)
-        (if (world-mux--enqueue-output connection (list item) :control-p t)
-            (when ready-p (setf (world-mux-connection-physical-ready-p connection) t))
-            (world-mux--stop-locked connection ':slow-consumer)))))
+        (when (world-mux--enqueue-output connection (list item))
+          (when ready-p (setf (world-mux-connection-physical-ready-p connection) t))))))
   nil)
 
 (-> world-mux-begin-stop-reply (world-mux-connection) null)
@@ -117,23 +108,17 @@ The third value is true if the reply closes the connection."))
                                                                  *world-mux-channel-methods*
                                                                  *application-client-methods*))
                       :interaction-types *application-interaction-kinds*
-                      :limits            (list :frame-octets     (world-frame--octet-limit)
-                                               :frame-values     *world-frame-value-limit*
-                                               :frame-depth      *world-frame-depth-limit*
-                                               :queued-octets    *world-mux-octet-limit*
-                                               :queued-frames    *world-mux-frame-limit*
-                                               :pending-requests *world-mux-request-limit*
-                                               :subscriptions    *world-mux-route-limit*)))))))
+                      :limits            (list :frame-octets (world-frame--octet-limit)
+                                               :frame-values *world-frame-value-limit*
+                                               :frame-depth  *world-frame-depth-limit*)))))))
 
 (-> world-mux--enqueue-route (world-mux-route list) boolean)
 (defun world-mux--enqueue-route (route items)
-  "Charge one route for its queued output until the physical writer flushes each frame."
+  "Track one route for its queued output until the physical writer flushes each frame."
   (let* ((connection (world-mux-route-connection route))
          (frames     (length items))
          (octets     (reduce #'+ items :key #'world-mux-item-size)))
     (when (and (not (world-mux-connection-draining-p connection))
-               (<= (+ (world-mux-route-outstanding-frames route) frames) 96)
-               (<= (+ (world-mux-route-outstanding-octets route) octets) (* 9 1024 1024))
                (world-mux--enqueue-output connection items))
       (incf (world-mux-route-outstanding-frames route) frames)
       (incf (world-mux-route-outstanding-octets route) octets)
@@ -203,7 +188,7 @@ On unexpected physical loss, call UNEXPECTED-LOSS-FUNCTION before ordinary clean
                  (not (or (world-mux-connection-reason connection)
                           (world-mux-connection-draining-p connection))))
         (flet ((encode (payload)
-                 "Build the bounded terminal frame for ROUTE."
+                 "Build the terminal frame for ROUTE."
                  (world-mux--output-item
                   (world-mux--route-event route ':subscription-closed
                                          :cursor (max (or cursor 0) (world-mux-route-cursor route))
@@ -211,10 +196,7 @@ On unexpected physical loss, call UNEXPECTED-LOSS-FUNCTION before ordinary clean
           (let* ((small (list :reason reason))
                  (item  (handler-case (encode (if data (append small (list :data data)) small))
                           (world-frame-error () (encode small)))))
-            (when (> (world-mux-item-size item) 4096)
-              (setf item (encode small)))
-            (unless (world-mux--enqueue-output connection (list item) :control-p t)
-              (world-mux--stop-locked connection ':slow-consumer)))))
+            (world-mux--enqueue-output connection (list item)))))
       (world-mux--finish-route-locked route reason)))
   nil)
 
@@ -226,29 +208,21 @@ On unexpected physical loss, call UNEXPECTED-LOSS-FUNCTION before ordinary clean
 
 (-> world-mux-route-resize-output-item (world-mux-route world-mux-item world-mux-item) boolean)
 (defun world-mux-route-resize-output-item (route queued prepared)
-  "Charge the encoded PREPARED frame in place of the metadata in QUEUED."
+  "Account for the encoded PREPARED frame in place of the metadata in QUEUED."
   (let* ((connection (world-mux-route-connection route))
          (queue      (world-mux-connection-output connection))
          (difference (- (world-mux-item-size prepared) (world-mux-item-size queued))))
     (with-lock-held ((world-mux-connection-lock connection))
-      (cond
-        ((and (or (not (plusp difference))
-                  (<= (+ (world-mux-queue-octets queue) difference) *world-mux-octet-limit*))
-              (<= (+ (world-mux-route-outstanding-octets route) difference) (* 9 1024 1024)))
-         (incf (world-mux-queue-octets queue) difference)
-         (incf (world-mux-route-outstanding-octets route) difference)
-         (setf (world-mux-item-size queued) (world-mux-item-size prepared))
-         t)
-        (t
-         (setf (world-mux-route-output-failed-p route) t)
-         (world-mux--retire-locked route ':slow-consumer)
-         nil)))))
+      (incf (world-mux-queue-octets queue) difference)
+      (incf (world-mux-route-outstanding-octets route) difference)
+      (setf (world-mux-item-size queued) (world-mux-item-size prepared))
+      t)))
 
 (-> world-mux-route-publish (world-mux-route keyword &key (:cursor integer) (:data t)
                                                         (:operation-id (option string))) boolean)
 (defun world-mux-route-publish (route topic &key cursor data operation-id)
   "Return true if the event is queued, already seen or unrequested.
-Retire ROUTE if the event cannot be encoded or queued."
+Retire ROUTE if the event cannot be encoded."
   (let* ((connection    (world-mux-route-connection route))
          (prepared-item nil)
          (queued-p      nil))
@@ -273,7 +247,9 @@ Retire ROUTE if the event cannot be encoded or queued."
                                   (when (world-mux--enqueue-route route (list item))
                                     (setf queued-p t))))
                       (progn (setf (world-mux-route-cursor route) cursor) t)
-                      (progn (world-mux--retire-locked route (if item ':slow-consumer ':resync-required)) nil)))))))
+                      (progn
+                        (unless item (world-mux--retire-locked route ':resync-required))
+                        nil)))))))
       (when (and prepared-item (not queued-p) (world-mux-item-after prepared-item))
         (funcall (world-mux-item-after prepared-item))))))
 
@@ -318,7 +294,7 @@ Retire ROUTE if the event cannot be encoded or queued."
          (host        (world-mux-server-host (world-mux-connection-server connection))))
     (unless (and (typep number '(integer 1 #xffffffffffffffff))
                  (string= name (format nil "~D" number))
-                 (listp topics) (every #'keywordp topics) (<= (length topics) 32)
+                 (listp topics) (every #'keywordp topics)
                  (or (and (null epoch) (null cursor))
                      (and (stringp epoch) (typep cursor '(integer 0 #xffffffffffffffff))))
                  (or (not (get-properties fields '(:incarnation)))
@@ -330,9 +306,8 @@ Retire ROUTE if the event cannot be encoded or queued."
                                        :topics topics :fields fields :request-id identifier
                                        :principal (world-mux-connection-principal connection))))
       (with-lock-held ((world-mux-connection-lock connection))
-        (when (or (world-mux-connection-reason connection)
-                  (>= (hash-table-count (world-mux-connection-routes connection)) *world-mux-route-limit*))
-          (world-mux-reject ':busy "The connection cannot admit another subscription."))
+        (when (world-mux-connection-reason connection)
+          (world-mux-reject ':unavailable "The connection is closed."))
         (unless (> number (world-mux-connection-last-subscription connection))
           (world-mux-reject ':conflict "Subscription identities must increase."))
         (setf (world-mux-connection-last-subscription connection) number
@@ -491,11 +466,8 @@ Retire ROUTE if the event cannot be encoded or queued."
                  (cond
                    (terminal-p
                      (world-mux--send-terminal-locked connection (world-mux-item-payload item) ':server-stopping))
-                   ((and (not (world-mux-connection-reason connection))
-                         (not (world-mux-connection-draining-p connection))
-                         (not (world-mux--enqueue-output connection (list item)
-                                                         :control-p (world-mux--control-method-p method))))
-                    (world-mux--stop-locked connection ':slow-consumer)))))))
+                  ((not (world-mux-connection-draining-p connection))
+                   (world-mux--enqueue-output connection (list item))))))))
       (when handle (world-mux--abandon-server connection handle))))
   nil)
 
@@ -543,39 +515,33 @@ Retire ROUTE if the event cannot be encoded or queued."
 
 (-> world-mux--queue-server-request (world-mux-connection list &key (:identifier integer) (:size integer)) null)
 (defun world-mux--queue-server-request (connection packet &key identifier size)
-  "Validate and admit one request, with a separate bounded control lane."
+  "Validate and admit one request into the corresponding worker lane."
   (handler-case
       (multiple-value-bind (method fields) (world-mux--request-fields packet)
         (when (eq method ':hello)
           (world-mux-reject ':protocol-error "Hello is only valid as the first request."))
-        (let* ((control-p (world-mux--control-method-p method))
-               (reserve-p (and control-p (<= size 4096)))
-               (queue     (case (world-mux--method-policy method ':lane ':work)
-                            (:control
-                             (world-mux-connection-control connection))
-                            (:query
-                             (world-mux-connection-queries connection))
-                            (otherwise
-                             (world-mux-connection-work connection))))
-               (frames    (+ 32 (if reserve-p *world-mux-control-limit* 0)))
-               (octets    (+ *world-mux-octet-limit* (if reserve-p (* 4096 *world-mux-control-limit*) 0)))
-               (outcome   (with-lock-held ((world-mux-connection-lock connection))
-                            (if (or (world-mux-connection-reason connection)
-                                    (world-mux-connection-draining-p connection)
-                                    (>= (world-mux-queue-frames queue) frames)
-                                    (> (+ size (world-mux-queue-octets queue)) octets))
-                                (world-mux--public-error ':busy "The world request lane is full.")
-                                (multiple-value-bind (disposition handle)
-                                    (world-mux--admit-server connection method fields)
-                                  (case disposition
-                                    (:new
-                                     (let ((item (make-world-mux-item :size size :payload (list identifier method fields handle))))
-                                       (world-mux--queue-add queue (list item) :frame-limit frames :octet-limit octets)
-                                       (world-mux--wake connection)))
-                                    (:settled
-                                     handle)
-                                    (otherwise
-                                     (world-mux--public-error disposition "The operation cannot be admitted."))))))))
+        (let* ((queue   (case (world-mux--method-policy method ':lane ':work)
+                          (:control
+                           (world-mux-connection-control connection))
+                          (:query
+                           (world-mux-connection-queries connection))
+                          (otherwise
+                           (world-mux-connection-work connection))))
+               (outcome (with-lock-held ((world-mux-connection-lock connection))
+                          (if (or (world-mux-connection-reason connection)
+                                  (world-mux-connection-draining-p connection))
+                              (world-mux--public-error ':unavailable "The world connection is closing.")
+                              (multiple-value-bind (disposition handle)
+                                  (world-mux--admit-server connection method fields)
+                                (case disposition
+                                  (:new
+                                   (let ((item (make-world-mux-item :size size :payload (list identifier method fields handle))))
+                                     (world-mux--queue-add queue (list item))
+                                     (world-mux--wake connection)))
+                                  (:settled
+                                   handle)
+                                  (otherwise
+                                   (world-mux--public-error disposition "The operation cannot be admitted."))))))))
          (when outcome (world-mux--send-outcome connection identifier outcome))))
     (world-mux-request-error (condition)
       (world-mux--send-outcome connection identifier (world-mux--error-outcome condition))))
@@ -657,19 +623,18 @@ Retire ROUTE if the event cannot be encoded or queued."
         (started-p  nil))
     (unwind-protect
          (with-lock-held ((world-mux-server-lock server))
-           (unless (or (world-mux-server-quiescing-p server)
-                       (>= (hash-table-count (world-mux-server-connections server)) *world-mux-connection-limit*))
-            (setf (sb-bsd-sockets:sockopt-tcp-nodelay socket) t)
-            (setf connection (make-world-mux-connection :server   server
-                                                       :principal (world-host-principal (world-mux-server-host server))))
-            (with-lock-held ((world-mux-connection-lock connection))
-              (world-mux--start-io connection socket)
-              (setf (world-mux-connection-supervisor connection)
-                    (make-thread (lambda () (world-mux--server-owner connection))
-                                 :name "Autolith accepted world connection")
-                    (gethash connection (world-mux-server-connections server)) t
-                    started-p t))
-            connection))
+            (unless (world-mux-server-quiescing-p server)
+             (setf (sb-bsd-sockets:sockopt-tcp-nodelay socket) t)
+             (setf connection (make-world-mux-connection :server   server
+                                                        :principal (world-host-principal (world-mux-server-host server))))
+             (with-lock-held ((world-mux-connection-lock connection))
+               (world-mux--start-io connection socket)
+               (setf (world-mux-connection-supervisor connection)
+                     (make-thread (lambda () (world-mux--server-owner connection))
+                                  :name "Autolith accepted world connection")
+                     (gethash connection (world-mux-server-connections server)) t
+                     started-p t))
+             connection))
       (unless started-p
         (if (and connection (world-mux-connection-stream connection))
             (progn

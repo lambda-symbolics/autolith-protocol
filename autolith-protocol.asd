@@ -26,6 +26,7 @@
   :components  ((:module     "tests"
                  :serial     t
                  :components ((:file "package")
+                              (:file "mux-tests")
                               (:file "tests"))))
   :perform     (asdf:test-op (operation component)
                  (declare (ignore operation component))

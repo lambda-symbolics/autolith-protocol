@@ -25,23 +25,18 @@
 (-> world-mux--submit-locked (world-mux-connection keyword &key (:fields list) (:route (option world-mux-route)))
     world-mux-ticket)
 (defun world-mux--submit-locked (connection method &key fields route)
-  "Register a pending request and queue its frame in ID order within the connection limits.
-The connection mutex must be held."
+  "Register a pending request and queue its frame in ID order under the connection mutex."
   (let* ((identifier   (1+ (world-mux-connection-request-counter connection)))
          (operation-id (getf fields :operation-id))
-         (control-p    (world-mux--method-policy method ':client-control-p))
          (ticket       (make-world-mux-ticket :identifier identifier :method method
                                              :operation-id operation-id :route route)))
     (when (or (world-mux-connection-reason connection)
               (and (not (eq method ':hello)) (not (world-mux-connection-physical-ready-p connection))))
       (world-mux--interrupt connection ticket :possibly-executed-p nil))
-    (unless (and (<= identifier #xffffffffffffffff)
-                 (< (hash-table-count (world-mux-connection-pending connection))
-                    (+ *world-mux-request-limit* (if control-p *world-mux-control-limit* 0))))
-      (world-mux-reject ':busy "The connection cannot admit another pending request."))
-    (let ((item (world-mux--output-item (list* method :id identifier fields))))
-      (unless (world-mux--enqueue-output connection (list item) :control-p control-p)
-        (world-mux-reject ':busy "The world connection writer is full.")))
+    (unless (<= identifier #xffffffffffffffff)
+      (world-mux-reject ':unavailable "The connection has exhausted request identities."))
+    (world-mux--enqueue-output connection
+                               (list (world-mux--output-item (list* method :id identifier fields))))
     (setf (world-mux-connection-request-counter connection) identifier
           (gethash identifier (world-mux-connection-pending connection)) ticket)
     ticket))
@@ -111,22 +106,21 @@ The connection mutex must be held."
 (defun world-mux--queue-delivery (route item size)
   "Admit one delivery without waiting for any route callback."
   (let ((connection (world-mux-route-connection route)))
-    (when (world-mux--queue-add (world-mux-route-queue route)
-                                (list (make-world-mux-item :payload item :size size))
-                                :frame-limit 128 :octet-limit *world-mux-octet-limit*)
-      (world-mux--wake connection)
-      t)))
+    (world-mux--queue-add (world-mux-route-queue route)
+                          (list (make-world-mux-item :payload item :size size)))
+    (world-mux--wake connection)
+    t))
 
 (-> world-mux--forget-client-route (world-mux-route keyword) (option world-mux-ticket))
 (defun world-mux--forget-client-route (route reason)
-  "Retire a route under the mutex and queue retirement, or stop the physical connection."
+  "Retire a route under the mutex and queue retirement if the connection is open."
   (world-mux--finish-route-locked route reason)
   (let ((connection (world-mux-route-connection route)))
     (unless (world-mux-connection-reason connection)
       (handler-case
           (world-mux--submit-locked connection ':unsubscribe
                                     :fields (list :subscription-id (world-mux-route-identifier route)))
-        (world-mux-request-error () (world-mux--stop-locked connection ':slow-consumer))
+        (world-mux-request-error () (world-mux--stop-locked connection ':disconnected))
         (world-mux-interrupted () nil)))))
 
 (-> world-mux--valid-cut-p (world-mux-route t) boolean)
@@ -177,8 +171,7 @@ The connection mutex must be held."
             (unless (world-mux--valid-cut-p route cut) (world-frame--fail ':syntax))
             (setf (world-mux-route-cut route) cut
                   (world-mux-route-received-cursor route) (getf cut :cursor))
-            (unless (world-mux--queue-delivery route (list :prepare cut) size)
-              (world-mux--forget-client-route route ':slow-consumer))))))
+            (world-mux--queue-delivery route (list :prepare cut) size)))))
     (remhash identifier (world-mux-connection-pending connection))
     (setf (world-mux-ticket-outcome ticket) outcome)
     (world-mux--wake connection)
@@ -224,8 +217,7 @@ The connection mutex must be held."
         (:subscription-closed
          (setf (world-mux-route-received-closed-p route) t)))
       (setf (world-mux-route-received-cursor route) cursor)
-      (unless (world-mux--queue-delivery route packet size)
-        (world-mux--forget-client-route route ':slow-consumer))))
+      (world-mux--queue-delivery route packet size)))
   nil)
 
 (-> world-mux--client-reader (world-mux-connection) null)
@@ -244,7 +236,10 @@ The connection mutex must be held."
                (world-mux--client-event connection packet size))
               ((and (world-mux-connection-physical-ready-p connection)
                     (world-mux--extension-p packet))
-               nil)
+               (loop for route being the hash-values of (world-mux-connection-routes connection)
+                     when (and (not (world-mux-route-close-reason route))
+                               (world-mux-route-unhandled-event-function route))
+                       do (world-mux--queue-delivery route (list :unhandled packet) size)))
               (t
                (world-frame--fail ':syntax))))))
     (world-frame-error () (world-mux--stop connection ':protocol-error))
@@ -279,34 +274,63 @@ The connection mutex must be held."
       (remf data :source-reference)))
   data)
 
+(-> world-mux--present-delivery (world-mux-route list function) null)
+(defun world-mux--present-delivery (route packet function)
+  "Call FUNCTION and report frontend failures with the original PACKET without retiring ROUTE."
+  (let ((original (copy-tree packet)))
+    (handler-case (funcall function)
+      (error (condition)
+        (world-mux--report-failure "delivery callback" condition)
+        (when-let ((fallback (world-mux-route-delivery-error-function route)))
+          (handler-case (funcall fallback route original condition)
+            (error (failure)
+              (world-mux--report-failure "delivery error callback" failure)))))))
+  nil)
+
 (-> world-mux--deliver (world-mux-route list) null)
 (defun world-mux--deliver (route packet)
-  "Apply one delivery in order and advance the applied cut only after its callback returns."
+  "Apply one delivery in order and advance the applied cut after presentation or fallback."
   (let ((connection (world-mux-route-connection route)))
     (ecase (first packet)
       (:prepare
        (let ((cut (second packet)))
-         (dolist (stream (getf (getf cut :snapshot) :streams))
-           (setf (getf stream :data) (world-mux--read-stream-prefix route (getf stream :data))))
-         (when-let ((prepare (world-mux-route-prepare-function route)))
-           (funcall prepare cut))
+         (world-mux--present-delivery
+          route packet
+          (lambda ()
+            (dolist (stream (getf (getf cut :snapshot) :streams))
+              (setf (getf stream :data) (world-mux--read-stream-prefix route (getf stream :data))))
+            (when-let ((prepare (world-mux-route-prepare-function route)))
+              (funcall prepare cut))))
          (with-lock-held ((world-mux-connection-lock connection))
-           (setf (world-mux-route-epoch route) (getf cut :epoch)
-                 (world-mux-route-cursor route) (getf cut :cursor)))))
+           (setf (world-mux-route-cut route) cut
+                 (world-mux-route-epoch route) (getf (second packet) :epoch)
+                 (world-mux-route-cursor route) (getf (second packet) :cursor)))))
+      (:unhandled
+       (let ((original (second packet)))
+         (world-mux--present-delivery
+          route original
+          (lambda ()
+            (when-let ((callback (world-mux-route-unhandled-event-function route)))
+              (funcall callback original))))))
       (:event
        (let* ((fields (rest packet))
               (topic  (getf fields :topic)))
-         (case topic
-           (:subscription-ready
-            (when-let ((ready (world-mux-route-ready-function route)))
-              (funcall ready route (world-mux-route-cut route)
-                             (getf (world-mux-connection-hello connection) :connection-id))))
-           (:subscription-closed
-            nil)
-           (otherwise
-            (when (member topic (world-mux-route-topics route))
-              (when-let ((callback (world-mux-route-event-function route)))
-                (funcall callback packet)))))
+         (world-mux--present-delivery
+          route packet
+          (lambda ()
+            (case topic
+              (:subscription-ready
+               (when-let ((ready (world-mux-route-ready-function route)))
+                 (funcall ready route (world-mux-route-cut route)
+                                (getf (world-mux-connection-hello connection) :connection-id))))
+              (:subscription-closed
+               nil)
+              (otherwise
+               (if (member topic (world-mux-route-topics route))
+                   (when-let ((callback (world-mux-route-event-function route)))
+                     (funcall callback packet))
+                   (when-let ((callback (world-mux-route-unhandled-event-function route)))
+                     (funcall callback packet)))))))
          (with-lock-held ((world-mux-connection-lock connection))
            (setf (world-mux-route-cursor route) (getf fields :cursor))
            (case topic
@@ -337,11 +361,7 @@ The connection mutex must be held."
                             (unless (world-mux-route-close-reason route)
                               (world-mux--queue-pop (world-mux-route-queue route))))
                while item
-               do (handler-case (world-mux--deliver route (world-mux-item-payload item))
-                    (error (condition)
-                      (world-mux--report-failure "delivery callback" condition)
-                      (with-lock-held ((world-mux-connection-lock connection))
-                        (world-mux--forget-client-route route ':callback-failed)))))
+               do (world-mux--deliver route (world-mux-item-payload item)))
       (world-mux--release-route route (world-mux-route-close-function route))))
   nil)
 
@@ -381,22 +401,27 @@ The connection mutex must be held."
 (-> world-mux-subscribe (world-mux-connection &key (:channel-id (option string)) (:topics list)
                                                    (:epoch (option string)) (:cursor (option integer)) (:fields list)
                                                    (:prepare-function (option function)) (:event-function (option function))
-                                                   (:ready-function (option function)) (:close-function (option function)))
+                                                   (:ready-function (option function)) (:close-function (option function))
+                                                   (:delivery-error-function (option function))
+                                                   (:unhandled-event-function (option function)))
     (values world-mux-route list))
 (defun world-mux-subscribe (connection &key channel-id topics epoch cursor fields
-                                            prepare-function event-function ready-function close-function)
+                                            prepare-function event-function ready-function close-function
+                                            delivery-error-function unhandled-event-function)
   "Subscribe and return the route and cut after replay and the ready callback.
-Call READY-FUNCTION with the route, cut and physical connection ID before later live events."
+Call READY-FUNCTION with the route, cut and physical connection ID before later live events.
+Call DELIVERY-ERROR-FUNCTION with the route, original packet and condition after presentation fails.
+Call UNHANDLED-EVENT-FUNCTION with unsupported packets or events outside TOPICS."
   (let ((route nil) (ready-p nil))
     (unwind-protect
          (let* ((ticket (with-lock-held ((world-mux-connection-lock connection))
-                          (when (>= (hash-table-count (world-mux-connection-routes connection)) *world-mux-route-limit*)
-                            (world-mux-reject ':busy "The connection cannot admit another subscription."))
                           (let ((identifier (format nil "~D" (incf (world-mux-connection-route-counter connection)))))
                             (setf route (make-world-mux-route :connection connection :identifier identifier
                                                                :channel-id channel-id :topics topics :fields fields
-                                                               :prepare-function prepare-function
-                                                               :ready-function   ready-function
+                                                               :prepare-function         prepare-function
+                                                               :ready-function           ready-function
+                                                               :delivery-error-function  delivery-error-function
+                                                               :unhandled-event-function unhandled-event-function
                                                                :event-function event-function :close-function close-function)
                                    (world-mux-route-worker route)
                                    (make-thread (lambda () (world-mux--delivery-loop route))

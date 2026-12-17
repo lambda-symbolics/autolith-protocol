@@ -45,6 +45,12 @@
 (defgeneric channel-subscription-present-event (subscription event)
   (:documentation "Apply the event envelope to SUBSCRIPTION before acknowledging delivery."))
 
+(defgeneric channel-subscription-delivery-error (subscription packet condition)
+  (:documentation "Report CONDITION from presentation of the original PACKET for SUBSCRIPTION."))
+
+(defgeneric channel-subscription-unhandled-event (subscription packet)
+  (:documentation "Present an unsupported packet or unrequested event for SUBSCRIPTION."))
+
 (defgeneric channel-subscription-forget (subscription &key wire-p reason)
   (:documentation "Release registration. WIRE-P and REASON describe closure of the route."))
 
@@ -67,6 +73,16 @@
 (defmethod channel-subscription-attachment-ready ((subscription channel-subscription) cut connection-id)
   "Return NIL for frontends that need no presentation after replay."
   (declare (ignore subscription cut connection-id))
+  nil)
+
+(defmethod channel-subscription-delivery-error ((subscription channel-subscription) packet condition)
+  "Return NIL after the transport has reported CONDITION to local diagnostics."
+  (declare (ignore subscription packet condition))
+  nil)
+
+(defmethod channel-subscription-unhandled-event ((subscription channel-subscription) packet)
+  "Return NIL for frontends that do not present unsupported packets."
+  (declare (ignore subscription packet))
   nil)
 
 (defmethod channel-subscription-forget ((subscription channel-subscription) &key wire-p reason)
@@ -149,6 +165,17 @@ Do not call this from a presentation callback for SUBSCRIPTION."
                                   (channel-subscription--deliver
                                    subscription attachment
                                    (lambda () (channel-subscription-event subscription event))))
+              :delivery-error-function
+              (lambda (route packet condition)
+                (declare (ignore route))
+                (channel-subscription--deliver
+                 subscription attachment
+                 (lambda () (channel-subscription-delivery-error subscription packet condition))))
+              :unhandled-event-function
+              (lambda (packet)
+                (channel-subscription--deliver
+                 subscription attachment
+                 (lambda () (channel-subscription-unhandled-event subscription packet))))
               :close-function   (lambda (reason)
                                   (channel-subscription--close subscription :wire-p t :reason reason
                                                                :attachment attachment)))
