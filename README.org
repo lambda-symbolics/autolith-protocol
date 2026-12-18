@@ -54,9 +54,11 @@ per matching event.
 
 Frames are buffered in order while a reader or callback is blocked. Queue
 sizes, pending requests, subscriptions and physical connections have no
-transport admission caps. Frame grammar, frame size and identity checks
-apply to the wire data. Operation ledgers retain their admission and
-receipt-cache policies.
+transport admission caps. The frame header is a four-byte unsigned payload
+length. =world-frame-maximum-payload-size= returns the largest value it can
+represent. There are no separate frame size, nesting or value count policies.
+Frame grammar and identity checks apply to wire data. Operation ledgers retain
+their admission and receipt-cache policies.
 
 Pass =:delivery-error-function= to =world-mux-subscribe= to handle
 presentation errors. The function receives the route, original packet and
@@ -72,7 +74,14 @@ Pass =:unhandled-event-function= to receive unrequested event topics and
 unsupported server packets that have well-formed record fields. The function
 receives the original packet on the ordered delivery worker. Unsupported
 server packets are delivered to every active route that has this function.
-Invalid frame data and malformed reply or event envelopes are protocol errors.
+After hello, invalid complete frames are reported and discarded. A malformed
+reply with a uniquely identifiable pending request ID signals
+=world-mux-interrupted= for that request, with the original frame condition in
+=world-mux-interrupted-cause=. The request may have executed. The client does
+not replay it. A bad subscription readiness or close barrier can retire that
+route without closing the connection. A failed event encoding can be reported
+without retiring the route. An incomplete frame, stream I/O failure or failed
+hello closes the connection.
 
 Frontends that use =channel-subscription= can specialize
 =channel-subscription-delivery-error= with the subscription, packet and
@@ -105,6 +114,9 @@ Define methods for your host class:
 
 For local diagnostics, set =*world-mux-failure-reporter*= to a function
 that accepts a context string and a condition.
+For a codec failure with an underlying condition, use =world-frame-error-cause=
+to inspect it. A =world-frame-error= describes invalid frame data and is
+separate from =world-terminal-error=.
 
 * Checks
 

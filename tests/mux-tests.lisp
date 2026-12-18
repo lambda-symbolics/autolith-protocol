@@ -1,29 +1,40 @@
 (in-package #:autolith-protocol)
 
 (defclass protocol-test-host ()
-  ((ledger :initform (world-operation-ledger-create "protocol-test")
-           :reader protocol-test-host-ledger)
-   (route :initform nil :accessor protocol-test-host-route)
-   (cleanup :initform (sb-thread:make-semaphore) :reader protocol-test-host-cleanup))
+  ((ledger  :initform      (world-operation-ledger-create "protocol-test")
+            :reader        protocol-test-host-ledger
+            :documentation "The operation ledger for the test host.")
+   (route   :initform      nil
+            :accessor      protocol-test-host-route
+            :documentation "The route that the peer registered.")
+   (cleanup :initform      (sb-thread:make-semaphore)
+            :reader        protocol-test-host-cleanup
+            :documentation "The semaphore signaled when producer cleanup completes."))
   (:documentation "A host used to exercise transport delivery and ownership."))
 
 (defmethod world-server-operation-ledger ((host protocol-test-host))
+  "Return the test operation ledger."
   (protocol-test-host-ledger host))
 
 (defmethod world-host-version ((host protocol-test-host))
+  "Return the test application version."
   "protocol-test")
 
 (defmethod world-host-principal ((host protocol-test-host))
+  "Return the principal for the test connection."
   "protocol-test-principal")
 
 (defmethod world-host-open-session ((host protocol-test-host))
+  "Open a test session without host state."
   nil)
 
 (defmethod world-host-close-session ((host protocol-test-host) session)
+  "Close the test session."
   (declare (ignore session))
   nil)
 
 (defmethod world-host-subscribe ((host protocol-test-host) route fields &key channel incarnation epoch cursor)
+  "Publish the initial cut and register the cleanup notification."
   (declare (ignore fields channel incarnation epoch cursor))
   (setf (protocol-test-host-route host) route)
   (world-mux-route-commit
@@ -33,7 +44,8 @@
                        (sb-thread:signal-semaphore (protocol-test-host-cleanup host)))))
 
 (defmethod world-host-dispatch ((host protocol-test-host) method fields
-                               &key connection request-id route handle session)
+                                &key connection request-id route handle session)
+  "Return the test catalogue."
   (declare (ignore fields connection request-id route handle session))
   (ecase method
     (:catalogue
@@ -42,12 +54,12 @@
 (-> protocol-test-call-with-server (function) t)
 (defun protocol-test-call-with-server (function)
   "Call FUNCTION with the endpoint, host and a function that returns the accepted connection."
-  (let* ((listener (make-instance 'sb-bsd-sockets:inet-socket :type ':stream :protocol ':tcp))
-         (host (make-instance 'protocol-test-host))
-         (server (world-mux-server-create host :identity '(:server-id "protocol-test")))
-         (accepted (sb-thread:make-semaphore))
+  (let* ((listener   (make-instance 'sb-bsd-sockets:inet-socket :type ':stream :protocol ':tcp))
+         (host       (make-instance 'protocol-test-host))
+         (server     (world-mux-server-create host :identity '(:server-id "protocol-test")))
+         (accepted   (sb-thread:make-semaphore))
          (connection nil)
-         (owner nil))
+         (owner      nil))
     (unwind-protect
          (progn
            (sb-bsd-sockets:socket-bind listener #(127 0 0 1) 0)
@@ -75,16 +87,19 @@
   "Test that queued output drains in order after the peer resumes reading and releases route ownership."
   (protocol-test-call-with-server
    (lambda (endpoint host accepted)
-     (let* ((socket (world-mux--connect-socket (getf endpoint :host) (getf endpoint :port)))
-            (stream (world-mux--socket-stream socket))
+     (let* ((socket     (world-mux--connect-socket (getf endpoint :host) (getf endpoint :port)))
+            (stream     (world-mux--socket-stream socket))
             (connection (funcall accepted))
-            (payload (make-string 65536 :initial-element #\x)))
+            (payload    (make-string 65536 :initial-element #\x)))
        (unwind-protect
             (progn
               (world-frame-write stream '(:hello :id 1 :versions (2) :capabilities nil))
               (autolith-protocol/tests::test-assert
                (getf (rest (world-frame-read stream)) :result)
                "The raw peer negotiates the connection.")
+              (write-sequence #(0 0 0 1 255) stream)
+              (world-frame-write stream '(:catalogue :id 1))
+              (world-frame-write stream '(:catalogue :id 9 :id 10))
               (world-frame-write stream '(:subscribe :id 2 :subscription-id "1" :topics (:state)))
               (autolith-protocol/tests::test-assert
                (getf (rest (world-frame-read stream)) :result)
@@ -93,6 +108,9 @@
                (eq (getf (rest (world-frame-read stream)) :topic) ':subscription-ready)
                "The raw peer receives the ready barrier.")
               (let ((route (protocol-test-host-route host)))
+                (autolith-protocol/tests::test-assert
+                 (not (world-mux-route-publish route ':state :cursor 1 :data #\x))
+                 "An unencodable event is reported without retiring the route.")
                 ;; The peer does not read until the whole batch has been published.
                 (loop for cursor from 1 to 512
                       do (world-mux-route-publish route ':state :cursor cursor :data payload))
@@ -106,7 +124,7 @@
                           "The resumed reader receives the next complete buffered event."))
                 (world-frame-write stream '(:unsubscribe :id 3 :subscription-id "1"))
                 (let ((retirement (world-frame-read stream))
-                      (reply (world-frame-read stream)))
+                      (reply      (world-frame-read stream)))
                   (autolith-protocol/tests::test-assert
                    (and (eq (getf (rest retirement) :topic) ':subscription-closed)
                         (eq (getf (getf (rest retirement) :data) :reason) ':unsubscribed)
@@ -126,42 +144,56 @@
   "Test that a blocked callback preserves ordered events while independent requests complete."
   (protocol-test-call-with-server
    (lambda (endpoint host accepted)
-     (declare (ignore accepted))
-     (let ((connection (world-mux-connect endpoint))
-           (entered (sb-thread:make-semaphore))
-           (resume (sb-thread:make-semaphore))
-           (finished (sb-thread:make-semaphore))
-           (closed (sb-thread:make-semaphore))
-           (seen nil)
-           (failures nil)
+     (let ((connection  (world-mux-connect endpoint))
+           (entered     (sb-thread:make-semaphore))
+           (resume      (sb-thread:make-semaphore))
+           (finished    (sb-thread:make-semaphore))
+           (closed      (sb-thread:make-semaphore))
+           (seen        nil)
+           (failures    nil)
            (unsupported nil)
-           (extension '(:future-form :value "raw"))
-           (payload (make-string 40960 :initial-element #\x)))
+           (extension   '(:future-form :value "raw"))
+           (payload     (make-string 40960 :initial-element #\x)))
        (unwind-protect
-            (let* ((route (world-mux-subscribe
-                           connection :topics '(:state)
-                           :prepare-function (lambda (cut) (declare (ignore cut)) (error 'simple-error))
-                           :ready-function (lambda (&rest arguments) (declare (ignore arguments)) (error 'simple-error))
-                           :delivery-error-function
-                           (lambda (route packet condition)
-                             (declare (ignore route condition))
-                             (push packet failures)
-                             (error 'simple-error))
-                           :unhandled-event-function (lambda (packet) (push packet unsupported))
-                           :event-function
-                           (lambda (packet)
-                             (let ((cursor (getf (rest packet) :cursor)))
-                               (when (= cursor 1)
-                                 (sb-thread:signal-semaphore entered)
-                                 (sb-thread:wait-on-semaphore resume))
-                               (push cursor seen)
-                               (when (= cursor 3) (error 'simple-error))
-                               (when (= cursor 512) (sb-thread:signal-semaphore finished))))
-                           :close-function (lambda (reason)
-                                             (declare (ignore reason))
-                                             (sb-thread:signal-semaphore closed))))
+            (let* ((route    (world-mux-subscribe
+                              connection :topics        '(:state)
+                              :prepare-function         (lambda (cut) (declare (ignore cut)) (error 'simple-error))
+                              :ready-function           (lambda (&rest arguments) (declare (ignore arguments)) (error 'simple-error))
+                              :delivery-error-function
+                              (lambda (route packet condition)
+                                (declare (ignore route condition))
+                                (push packet failures)
+                                (error 'simple-error))
+                              :unhandled-event-function (lambda (packet) (push packet unsupported))
+                              :event-function
+                              (lambda (packet)
+                                (let ((cursor (getf (rest packet) :cursor)))
+                                  (when (= cursor 1)
+                                    (sb-thread:signal-semaphore entered)
+                                    (sb-thread:wait-on-semaphore resume))
+                                  (push cursor seen)
+                                  (when (= cursor 3) (error 'sb-kernel::control-stack-exhausted))
+                                  (when (= cursor 512) (sb-thread:signal-semaphore finished))))
+                              :close-function           (lambda (reason)
+                                                          (declare (ignore reason))
+                                                          (sb-thread:signal-semaphore closed))))
                    (producer (protocol-test-host-route host)))
               (world-mux-route-publish producer ':state :cursor 1 :data payload)
+              (let* ((server (funcall accepted))
+                     (ticket (with-lock-held ((world-mux-connection-lock connection))
+                               (let ((identifier (incf (world-mux-connection-request-counter connection))))
+                                 (setf (gethash identifier (world-mux-connection-pending connection))
+                                       (make-world-mux-ticket :identifier identifier :method ':catalogue))))))
+                (with-lock-held ((world-mux-connection-lock server))
+                  (world-mux--enqueue-output
+                   server (list (world-mux--output-item
+                                 (list :reply :id (world-mux-ticket-identifier ticket) :result nil :error nil)))))
+                (autolith-protocol/tests::test-assert
+                 (handler-case (world-mux--ticket-result connection ticket)
+                   (world-mux-interrupted (condition)
+                     (and (world-mux-interrupted-possibly-executed-p condition)
+                          (typep (world-mux-interrupted-cause condition) 'world-frame-error))))
+                 "A malformed reply interrupts only the identified request."))
               (sb-thread:wait-on-semaphore entered)
               (with-lock-held ((world-mux-connection-lock (world-mux-route-connection producer)))
                 (world-mux--enqueue-output (world-mux-route-connection producer)
@@ -198,33 +230,33 @@
 (defun protocol-test-delivery-recovery ()
   "Test that preparation, ready and event errors preserve delivery bookkeeping and fallback packets."
   (let* ((connection (make-world-mux-connection :hello '(:connection-id "test")))
-         (failures nil)
-         (unhandled nil)
-         (seen nil)
-         (route (make-world-mux-route
-                 :connection connection :identifier "1" :topics '(:state)
-                 :prepare-function (lambda (cut) (declare (ignore cut)) (error 'simple-error))
-                 :ready-function (lambda (&rest arguments) (declare (ignore arguments)) (error 'simple-error))
-                 :event-function (lambda (packet)
-                                   (if (= 1 (getf (rest packet) :cursor))
-                                       (error 'simple-error)
-                                       (push packet seen)))
-                 :unhandled-event-function (lambda (packet) (push packet unhandled))
-                 :delivery-error-function
-                 (lambda (route packet condition)
-                   (declare (ignore route condition))
-                   (push packet failures)
-                   (error 'simple-error))))
-         (cut '(:epoch "test" :cursor 0 :snapshot (:state nil)))
-         (prepare (list :prepare cut))
+         (failures   nil)
+         (unhandled  nil)
+         (seen       nil)
+         (route      (make-world-mux-route
+                      :connection connection :identifier "1" :topics '(:state)
+                      :prepare-function         (lambda (cut) (declare (ignore cut)) (error 'simple-error))
+                      :ready-function           (lambda (&rest arguments) (declare (ignore arguments)) (error 'simple-error))
+                      :event-function           (lambda (packet)
+                                                  (if (= 1 (getf (rest packet) :cursor))
+                                                      (error 'simple-error)
+                                                      (push packet seen)))
+                      :unhandled-event-function (lambda (packet) (push packet unhandled))
+                      :delivery-error-function
+                      (lambda (route packet condition)
+                        (declare (ignore route condition))
+                        (push packet failures)
+                        (error 'simple-error))))
+         (cut        '(:epoch "test" :cursor 0 :snapshot (:state nil)))
+         (prepare    (list :prepare cut))
          (invalid-prefix
            '(:prepare (:epoch "test" :cursor 0
                        :snapshot (:streams ((:data (:start 1 :end 2 :source-reference (:length 2))))))))
-         (ready (world-mux--route-event route ':subscription-ready :cursor 0))
-         (first (world-mux--route-event route ':state :cursor 1 :data '(:unknown :payload)))
-         (second (world-mux--route-event route ':state :cursor 2 :data '(:state :idle)))
-         (unknown (world-mux--route-event route ':future-topic :cursor 3 :data "raw"))
-         (extension '(:future-form :value "raw")))
+         (ready      (world-mux--route-event route ':subscription-ready :cursor 0))
+         (first      (world-mux--route-event route ':state :cursor 1 :data '(:unknown :payload)))
+         (second     (world-mux--route-event route ':state :cursor 2 :data '(:state :idle)))
+         (unknown    (world-mux--route-event route ':future-topic :cursor 3 :data "raw"))
+         (extension  '(:future-form :value "raw")))
     (world-mux--deliver route prepare)
     (world-mux--deliver route invalid-prefix)
     (world-mux--deliver route ready)

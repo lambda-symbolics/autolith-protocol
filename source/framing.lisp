@@ -2,57 +2,65 @@
 
 ;;;; -- World Socket Frames --
 
-(defparameter *world-frame-octet-limit* (* 8 1024 1024)
-  "The maximum number of UTF-8 octets in a world frame payload.")
+(-> world-frame-maximum-payload-size () (unsigned-byte 32))
+(defun world-frame-maximum-payload-size ()
+  "Return the largest size representable by the four-byte payload length."
+  #xffffffff)
 
-(-> world-frame--octet-limit () (integer 0))
-(defun world-frame--octet-limit ()
-  "Return the configured payload limit capped at the largest unsigned 32-bit size."
-  (min *world-frame-octet-limit* #xffffffff))
-
-(defparameter *world-frame-depth-limit* 64
-  "The maximum nesting depth of a world frame value.")
-
-(defparameter *world-frame-value-limit* 262144
-  "The maximum number of values in a world frame.")
-
-(define-condition world-frame-error (world-terminal-error)
+(define-condition world-frame-error (world-protocol-error)
   ((reason :initarg       :reason
            :reader        world-frame-error-reason
            :type          keyword
-           :documentation "The reason the frame could not be encoded or decoded."))
-  (:documentation "A malformed or oversized world socket frame."))
+           :documentation "The reason the frame could not be encoded or decoded.")
+   (cause  :initarg       :cause
+           :initform      nil
+           :reader        world-frame-error-cause
+           :documentation "The original error, if the failure has an underlying cause."))
+  (:documentation "Invalid frame data. No transport boundary was lost."))
 
-(-> world-frame--fail (keyword) nil)
-(defun world-frame--fail (reason)
-  "Signal a frame error without including peer data in the diagnostic."
-  (error 'world-frame-error :operation ':frame :reason reason
+(-> world-frame--fail (keyword &optional (option condition)) nil)
+(defun world-frame--fail (reason &optional cause)
+  "Signal a frame error without including peer data in its message."
+  (error 'world-frame-error :reason reason :cause cause
                             :message (format nil "Invalid world frame (~(~A~))." reason)))
 
-(-> world-frame--read-octets (stream (integer 1) &key (:allow-end-p boolean))
-    (option (vector (unsigned-byte 8))))
-(defun world-frame--read-octets (stream count &key allow-end-p)
-  "Read COUNT octets. Return NIL at clean end of input if ALLOW-END-P is true."
-  (let ((octets (make-array count :element-type '(unsigned-byte 8))))
-    (loop with start = 0
-          while (< start count)
-          do (let ((end (read-sequence octets stream :start start)))
-               (when (= start end)
-                 (if (and allow-end-p (zerop start))
-                     (return-from world-frame--read-octets nil)
-                     (world-frame--fail ':truncated)))
-               (setf start end)))
-    octets))
+(-> world-frame--read-octets (stream (vector (unsigned-byte 8)) integer &key (:allow-end-p boolean)) boolean)
+(defun world-frame--read-octets (stream octets end &key allow-end-p)
+  "Fill OCTETS up to END, or return false if EOF is allowed and nothing was read."
+  (loop with start = 0
+        while (< start end)
+        do (let ((next (read-sequence octets stream :start start :end end)))
+             (when (= start next)
+               (when (and allow-end-p (zerop start))
+                 (return-from world-frame--read-octets nil))
+               (error 'world-terminal-error :operation ':read
+                                            :message   "The world stream ended inside a frame."))
+             (setf start next)))
+  t)
 
 (-> world-frame--payload-octets (stream) (option (vector (unsigned-byte 8))))
 (defun world-frame--payload-octets (stream)
-  "Read one bounded payload. Return NIL at clean end of input."
-  (when-let ((header (world-frame--read-octets stream 4 :allow-end-p t)))
-    (let ((size (reduce (lambda (accumulator octet) (+ (ash accumulator 8) octet))
-                        header :initial-value 0)))
-      (unless (<= 1 size (world-frame--octet-limit))
-        (world-frame--fail ':size))
-      (world-frame--read-octets stream size))))
+  "Read one payload. Return NIL at clean EOF. Allocate as bytes arrive."
+  (let ((header (make-array 4 :element-type '(unsigned-byte 8))))
+    (when (world-frame--read-octets stream header 4 :allow-end-p t)
+      (let* ((size       (reduce (lambda (accumulator octet) (+ (ash accumulator 8) octet))
+                                 header :initial-value 0))
+             (chunk-size (min size 65536)))
+        (if (<= size chunk-size)
+            (let ((payload (make-array size :element-type '(unsigned-byte 8))))
+              (world-frame--read-octets stream payload size)
+              payload)
+            (let ((chunks  (loop for left downfrom size by chunk-size
+                                 while (plusp left)
+                                 for count = (min left chunk-size)
+                                 for chunk = (make-array count :element-type '(unsigned-byte 8))
+                                 do (world-frame--read-octets stream chunk count)
+                                 collect chunk))
+                  (payload (make-array size :element-type '(unsigned-byte 8))))
+              (loop for chunk in chunks
+                    for start from 0 by chunk-size
+                    do (replace payload chunk :start1 start))
+              payload))))))
 
 (-> world-frame--keyword-name-p (string) boolean)
 (defun world-frame--keyword-name-p (name)
@@ -80,23 +88,21 @@
 
 (-> world-frame-rational-p (t) boolean)
 (defun world-frame-rational-p (value)
-  "Return true if VALUE is a rational with frame-sized components."
-  (and (rationalp value)
-       (<= (integer-length (abs (numerator value))) 256)
-       (<= (integer-length (denominator value)) 256)))
+  "Return true if VALUE is an integer or ratio, both represented in decimal on the wire."
+  (rationalp value))
+
+(-> world-frame--decimal-digits-p (string integer integer) boolean)
+(defun world-frame--decimal-digits-p (source start end)
+  "Return true if the given range contains only ASCII decimal digits."
+  (loop for index from start below end always (char<= #\0 (char source index) #\9)))
 
 (-> world-frame--integer (string &key (:start (integer 0)) (:end (option (integer 0))))
     (option integer))
 (defun world-frame--integer (source &key (start 0) (end (length source)))
-  "Parse a signed decimal integer of at most 256 bits, or return NIL."
-  (let* ((sign   (and (< start end) (find (char source start) "+-")))
-         (digits (if sign (1+ start) start)))
-    (when (and (<= 1 (- end digits) 78)
-               (loop for index from digits below end
-                     always (char<= #\0 (char source index) #\9)))
-      (let ((value (parse-integer source :start start :end end)))
-        (when (world-frame-rational-p value)
-          value)))))
+  "Parse a signed decimal integer, or return NIL."
+  (let ((digits (if (and (< start end) (find (char source start) "+-")) (1+ start) start)))
+    (when (and (< digits end) (world-frame--decimal-digits-p source digits end))
+      (values (parse-integer source :start start :end end :radix 10)))))
 
 (-> world-frame--finite-float-p (float) boolean)
 (defun world-frame--finite-float-p (value)
@@ -105,36 +111,31 @@
 
 (-> world-frame--float (string) (option float))
 (defun world-frame--float (token)
-  "Parse a finite decimal float, or return NIL."
-  (when (<= 1 (length token) 96)
-    (let* ((marker   (position-if (lambda (character) (find character "eEsSfFdDlL")) token))
-           (end      (or marker (length token)))
-           (point    (position #\. token :end end))
-           (exponent (if marker (world-frame--integer token :start (1+ marker)) 0))
-           (digits   (if point
-                         (concatenate 'string (subseq token 0 point) (subseq token (1+ point) end))
-                         (subseq token 0 end)))
-           (integer  (world-frame--integer digits)))
-      (when (and (or point marker) integer exponent (<= -400 exponent 400)
-                 (or (not point) (= (1+ point) end)
-                     (not (find (char token (1+ point)) "+-"))))
-        (let ((type (case (and marker (char-downcase (char token marker)))
-                      (#\s
-                       'short-float)
-                      (#\f
-                       'single-float)
-                      (#\l
-                       'long-float)
-                      (otherwise
-                       'double-float))))
-          (handler-case
-              (let ((value (coerce (* (abs integer)
-                                      (expt 10 (- exponent (if point (- end point 1) 0))))
-                                   type)))
-                (when (world-frame--finite-float-p value)
-                  (if (char= (char token 0) #\-) (- value) value)))
-            (arithmetic-error ()
-              nil)))))))
+  "Parse a finite decimal float, or return NIL. Read only validated decimal syntax."
+  (let* ((size   (length token))
+         (marker (position-if (lambda (character) (find character "eEsSfFdDlL")) token))
+         (end    (or marker size))
+         (point  (position #\. token :end end))
+         (start  (if (and (plusp end) (find (char token 0) "+-")) 1 0)))
+    (when (and (or point marker)
+               (< start (if point (1- end) end))
+               (world-frame--decimal-digits-p token start (or point end))
+               (or (not point) (world-frame--decimal-digits-p token (1+ point) end))
+               (or (not marker)
+                   (let* ((next   (1+ marker))
+                          (digits (if (and (< next size) (find (char token next) "+-"))
+                                      (1+ next) next)))
+                     (and (< digits size) (world-frame--decimal-digits-p token digits size)))))
+      (handler-case
+          (with-standard-io-syntax
+            (let* ((*read-eval*                 nil)
+                   (*read-default-float-format* 'double-float)
+                   (text                        (if (and (not marker) point (= (1+ point) end))
+                                                    (concatenate 'string token "0")
+                                                    token))
+                   (value                       (read-from-string text)))
+              (when (and (floatp value) (world-frame--finite-float-p value)) value)))
+        ((or arithmetic-error reader-error) () nil)))))
 
 (-> world-frame--atom (string hash-table) t)
 (defun world-frame--atom (token names)
@@ -152,7 +153,6 @@
              (find-symbol canonical '#:keyword)
              (setf (gethash canonical names) (make-symbol canonical))))))
     (t
-     (when (> (length token) 160) (world-frame--fail ':syntax))
      (let ((slash (position #\/ token)))
        (or (if slash
                (let ((numerator   (world-frame--integer token :end slash))
@@ -163,11 +163,11 @@
 
 (-> world-frame--parse (string) t)
 (defun world-frame--parse (source)
-  "Parse one bounded data form from SOURCE."
+  "Parse one data form from SOURCE using a stack of open lists."
   (let ((index 0)
-        (count 0)
         (size  (length source))
-        (names (make-hash-table :test #'equal)))
+        (names (make-hash-table :test #'equal))
+        (lists nil))
     (labels ((peek ()
                "Return the next character, or NIL at the end of SOURCE."
                (and (< index size) (char source index)))
@@ -204,106 +204,74 @@
                                   (setf (char value output) (char source input)))
                          value)))))
 
-             (charge (depth)
-               "Charge one wire list or atom at DEPTH."
-               (unless (and (<= depth *world-frame-depth-limit*)
-                            (<= (incf count) *world-frame-value-limit*))
-                 (world-frame--fail ':structure)))
+             (read-atom ()
+               "Consume the next scalar token."
+               (let ((start index))
+                 (loop for character = (peek)
+                       while (and character (not (space-p character))
+                                  (not (find character '(#\( #\) #\"))))
+                       do (incf index))
+                 (world-frame--atom (subseq source start index) names)))
 
-             (expect (character)
-               "Consume CHARACTER after any whitespace."
-               (skip-space)
-               (unless (eql (take-character) character) (world-frame--fail ':syntax)))
+             (structured (value)
+               "Convert null and false and validate a member of an object or array."
+               (cond
+                 ((null value)
+                  (json-false))
+                 ((eq value ':null)
+                  nil)
+                 ((or (eq value t) (stringp value) (numberp value)
+                      (hash-table-p value) (vectorp value))
+                  value)
+                 (t
+                  (world-frame--fail ':syntax))))
 
-             (read-object (depth)
-               "Read string-keyed members directly into an object at DEPTH."
-               (let ((object (make-hash-table :test #'equal)))
-                 (loop do (skip-space)
-                       until (eql (peek) #\))
-                       do (charge (1+ depth))
-                          (expect #\()
-                          (let* ((key   (read-value (+ depth 2)))
-                                 (value (read-value (+ depth 2) t)))
-                            (unless (and (stringp key) (not (nth-value 1 (gethash key object))))
-                              (world-frame--fail ':syntax))
-                            (setf (gethash key object) value))
-                          (expect #\)))
-                 (take-character)
-                 object))
-
-             (read-array (depth)
-               "Read array members directly into a vector at DEPTH."
-               (let ((array (make-array 0 :adjustable t :fill-pointer 0)))
-                 (loop do (skip-space)
-                       until (eql (peek) #\))
-                       do (vector-push-extend (read-value (1+ depth) t) array))
-                 (take-character)
-                 array))
-
-             (read-list (depth)
-               "Read a list or a structured collection at DEPTH."
-               (skip-space)
-               (if (eql (peek) #\))
-                   (progn (take-character) nil)
-                   (let ((first (read-value (1+ depth))))
-                     (case first
-                       (:object
-                        (read-object depth))
-                       (:array
-                        (read-array depth))
-                       (otherwise
-                        (cons first
-                              (loop do (skip-space)
-                                    until (eql (peek) #\))
-                                    collect (read-value (1+ depth))
-                                    finally (take-character))))))))
-
-             (read-value (depth &optional structured-p)
-               "Read the next value at DEPTH with distinct structured false and null values."
-               (skip-space)
-               (charge depth)
-               (let ((value
-                       (case (peek)
-                         (#\(
-                          (take-character)
-                          (read-list depth))
-                         (#\"
-                          (take-character)
-                          (read-string-value))
-                         (otherwise
-                          (let ((start index))
-                            (loop for character = (peek)
-                                  while (and character (not (space-p character))
-                                             (not (find character '(#\( #\) #\"))))
-                                  do (incf index))
-                            (world-frame--atom (subseq source start index) names))))))
-                 (if structured-p
-                     (cond
-                       ((null value)
-                        (json-false))
-                       ((eq value ':null)
-                        nil)
-                       ((or (eq value t) (stringp value) (numberp value)
-                            (hash-table-p value) (vectorp value))
-                        value)
-                       (t
-                        (world-frame--fail ':syntax)))
-                     value))))
-      (let ((value (read-value 0)))
+             (finish-list (values)
+               "Interpret a completed list, including any reserved collection marker."
+               (case (first values)
+                 (:object
+                  (let ((object (make-hash-table :test #'equal)))
+                    (dolist (entry (rest values) object)
+                      (unless (and (consp entry) (consp (rest entry)) (null (cddr entry))
+                                   (stringp (first entry))
+                                   (not (nth-value 1 (gethash (first entry) object))))
+                        (world-frame--fail ':syntax))
+                      (setf (gethash (first entry) object) (structured (second entry))))))
+                 (:array
+                  (map 'vector #'structured (rest values)))
+                 (otherwise
+                  values))))
+      (loop
         (skip-space)
-        (unless (= index size)
-          (world-frame--fail ':trailing))
-        value))))
+        (if (eql (peek) #\()
+            (progn (take-character) (push nil lists))
+            (let ((value (case (peek)
+                           (#\)
+                            (unless lists (world-frame--fail ':syntax))
+                            (take-character)
+                            (finish-list (nreverse (pop lists))))
+                           (#\"
+                            (take-character)
+                            (read-string-value))
+                           (otherwise
+                            (read-atom)))))
+              (if lists
+                  (push value (first lists))
+                  (progn
+                    (skip-space)
+                    (unless (= index size) (world-frame--fail ':trailing))
+                    (return value)))))))))
 
 (-> world-frame--decode-payload ((vector (unsigned-byte 8)) &key (:start (integer 0))) list)
 (defun world-frame--decode-payload (octets &key (start 0))
-  "Decode the bounded payload portion of OCTETS."
-  (let* ((source  (handler-case (utf8-octets-to-string octets :start start)
-                    (utf8-conversion-failed () (world-frame--fail ':encoding))))
-         (message (world-frame--parse source)))
-    (unless (consp message)
-      (world-frame--fail ':syntax))
-    message))
+  "Decode the payload portion of OCTETS."
+  (unless (< start (length octets)) (world-frame--fail ':size))
+  (handler-case
+      (let ((message (world-frame--parse (utf8-octets-to-string octets :start start))))
+        (unless (consp message) (world-frame--fail ':syntax))
+        message)
+    (utf8-conversion-failed (cause) (world-frame--fail ':encoding cause))
+    (sb-kernel::control-stack-exhausted (cause) (world-frame--fail ':decoding cause))))
 
 (-> world-frame-read (stream) (values list (integer 0)))
 (defun world-frame-read (stream)
@@ -319,7 +287,7 @@
     (world-frame--fail ':truncated))
   (let ((length (reduce (lambda (accumulator octet) (+ (ash accumulator 8) octet))
                         octets :end 4 :initial-value 0)))
-    (unless (and (<= 1 length (world-frame--octet-limit)) (= (+ 4 length) (length octets)))
+    (unless (= (+ 4 length) (length octets))
       (world-frame--fail ':size))
     (world-frame--decode-payload octets :start 4)))
 
@@ -328,9 +296,10 @@
   "Return the validated UTF-8 payload size and value count. Write to STREAM if supplied."
   (unless (consp message)
     (world-frame--fail ':syntax))
-  (let ((limit  (world-frame--octet-limit))
-        (count  0)
-        (octets 0))
+  (let ((count  0)
+        (octets 0)
+        (work   (list (list :value message)))
+        (active (make-hash-table :test #'eq)))
     (labels ((emit-character (character)
                "Count the UTF-8 bytes of CHARACTER. Write CHARACTER to STREAM if supplied."
                (let ((code (char-code character)))
@@ -345,7 +314,7 @@
                                  3)
                                 (t
                                  4))))
-               (when (> octets limit)
+               (when (> octets (world-frame-maximum-payload-size))
                  (world-frame--fail ':size))
                (when stream
                  (write-char character stream)))
@@ -354,15 +323,25 @@
                "Count TEXT and write to STREAM if supplied."
                (loop for character across text do (emit-character character)))
 
-             (charge (depth)
-               "Charge one emitted list or atom at DEPTH."
-               (unless (and (<= depth *world-frame-depth-limit*)
-                            (<= (incf count) *world-frame-value-limit*))
-                 (world-frame--fail ':structure)))
+             (begin (value)
+               "Mark an open collection, rejecting a cycle through its members."
+               (when (gethash value active) (world-frame--fail ':syntax))
+               (setf (gethash value active) t)
+               (push (list :close value) work))
 
-             (emit (value depth &optional structured-p)
-               "Emit VALUE at DEPTH with structured scalar spelling if STRUCTURED-P is true."
-               (charge depth)
+             (emit-name (value)
+               "Emit one canonical wire name."
+               (let ((name (symbol-name value)))
+                 (unless (if (keywordp value)
+                             (eq (world-frame--keyword name) value)
+                             (world-frame-name-p value))
+                   (world-frame--fail ':keyword))
+                 (emit-character #\:)
+                 (loop for character across name do (emit-character (char-downcase character)))))
+
+             (emit (value structured-p)
+               "Emit a scalar or schedule a collection and its members."
+               (incf count)
                (when structured-p
                  (cond
                    ((null value)
@@ -376,84 +355,88 @@
                     (world-frame--fail ':syntax))))
                (typecase value
                  (cons
+                  (unless (proper-list-p value) (world-frame--fail ':syntax))
+                  (begin value)
                   (emit-character #\()
-                  (loop for tail = value then (rest tail)
-                        while (consp tail)
-                        do (unless (eq tail value) (emit-character #\Space))
-                           (emit (first tail) (1+ depth))
-                        finally (unless (null tail) (world-frame--fail ':syntax)))
-                  (emit-character #\)))
+                  (push (list :list value t) work))
                  (string
-                  (when (> (length value) limit)
-                    (world-frame--fail ':size))
                   (emit-character #\")
                   (loop for character across value
                         do (when (find character '(#\" #\\)) (emit-character #\\))
                            (emit-character character))
                   (emit-character #\"))
                  (hash-table
-                  (when (> (+ count 1 (* 3 (hash-table-count value))) *world-frame-value-limit*)
-                    (world-frame--fail ':structure))
+                  (begin value)
+                  (incf count)
+                  (emit-text "(:object")
                   (let ((keys (sort (loop for key being the hash-keys of value
-                                         collect (if (stringp key) key (world-frame--fail ':syntax)))
+                                          collect (if (stringp key) key (world-frame--fail ':syntax)))
                                     #'string<)))
-                    (emit-character #\()
-                    (emit ':object (1+ depth))
-                    (loop for tail on keys
-                          for key = (first tail)
-                          do (when (and (rest tail) (string= key (second tail)))
-                               (world-frame--fail ':syntax))
-                             (emit-text " (")
-                             (charge (1+ depth))
-                             (emit key (+ depth 2))
-                             (emit-character #\Space)
-                             (emit (gethash key value) (+ depth 2) t)
-                             (emit-character #\)))
-                    (emit-character #\))))
+                    (when keys (push (list :object value keys) work))))
                  (vector
-                  (emit-character #\()
-                  (emit ':array (1+ depth))
-                  (loop for member across value
-                        do (emit-character #\Space)
-                           (emit member (1+ depth) t))
-                  (emit-character #\)))
-                 (keyword
-                  (let ((name (symbol-name value)))
-                    (unless (eq (world-frame--keyword name) value)
-                      (world-frame--fail ':keyword))
-                    (emit-character #\:)
-                    (loop for character across name do (emit-character (char-downcase character)))))
+                  (begin value)
+                  (incf count)
+                  (emit-text "(:array")
+                  (when (plusp (length value)) (push (list :array value 0) work)))
                  ((member t nil)
                   (emit-text (if value "t" "nil")))
                  (symbol
-                  (unless (world-frame-name-p value) (world-frame--fail ':keyword))
-                  (emit-character #\:)
-                  (loop for character across (symbol-name value)
-                        do (emit-character (char-downcase character))))
+                  (emit-name value))
                  (rational
-                  (unless (world-frame-rational-p value)
-                    (world-frame--fail ':number))
                   (emit-text (princ-to-string value)))
                  (float
-                  (unless (world-frame--finite-float-p value)
-                    (world-frame--fail ':number))
+                  (unless (world-frame--finite-float-p value) (world-frame--fail ':number))
                   (emit-text (princ-to-string value)))
                  (otherwise
-                  (world-frame--fail ':syntax)))))
+                  (world-frame--fail ':syntax))))
+
+             (step-output (task)
+               "Emit one item and schedule its continuation if necessary."
+               (destructuring-bind (kind &optional value position) task
+                 (ecase kind
+                   (:value
+                    (emit value position))
+                   (:close
+                    (emit-character #\))
+                    (remhash value active))
+                   (:end-member
+                    (emit-character #\)))
+                   (:list
+                    (unless position (emit-character #\Space))
+                    (when (rest value) (push (list :list (rest value)) work))
+                    (emit (first value) nil))
+                   (:array
+                    (emit-character #\Space)
+                    (when (< (1+ position) (length value))
+                      (push (list :array value (1+ position)) work))
+                    (emit (aref value position) t))
+                   (:object
+                    (let ((key (first position)))
+                      (when (rest position)
+                        (when (string= key (second position)) (world-frame--fail ':syntax))
+                        (push (list :object value (rest position)) work))
+                      (incf count)
+                      (emit-text " (")
+                      (emit key nil)
+                      (emit-character #\Space)
+                      (push '(:end-member) work)
+                      (emit (gethash key value) t)))))))
       (with-standard-io-syntax
         (let ((*read-default-float-format* 'double-float))
-          (emit message 0))))
+          (loop while work do (step-output (pop work))))))
     (values octets count)))
 
 (-> world-frame-size (list &key (:header-p boolean)) (values (integer 0) (integer 0)))
 (defun world-frame-size (message &key (header-p t))
   "Return the validated UTF-8 size and value count. Include the header if HEADER-P is true."
-  (multiple-value-bind (octets count) (world-frame--emit message)
-    (values (+ (if header-p 4 0) octets) count)))
+  (handler-case
+      (multiple-value-bind (octets count) (world-frame--emit message)
+        (values (+ (if header-p 4 0) octets) count))
+    (sb-kernel::control-stack-exhausted (cause) (world-frame--fail ':encoding cause))))
 
 (-> world-frame--render (list) string)
 (defun world-frame--render (message)
-  "Render MESSAGE as one bounded data form."
+  "Render MESSAGE as one data form."
   (with-output-to-string (stream)
     (world-frame--emit message stream)))
 
@@ -461,7 +444,8 @@
 (defun world-frame-encode (message)
   "Return the binary header and UTF-8 payload of MESSAGE as one frame."
   (let* ((payload (handler-case (utf8-string-to-octets (world-frame--render message))
-                    (utf8-conversion-failed () (world-frame--fail ':encoding))))
+                    (utf8-conversion-failed (cause) (world-frame--fail ':encoding cause))
+                    (sb-kernel::control-stack-exhausted (cause) (world-frame--fail ':encoding cause))))
          (size    (length payload)))
     (let ((frame (make-array (+ 4 size) :element-type '(unsigned-byte 8))))
       (dotimes (index 4)

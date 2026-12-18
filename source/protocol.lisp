@@ -51,7 +51,11 @@
    (possibly-executed-p :initarg       :possibly-executed-p
                         :initform      t
                         :reader        world-mux-interrupted-possibly-executed-p
-                        :documentation "False only when the request could not have executed."))
+                        :documentation "False only when the request could not have executed.")
+   (cause               :initarg       :cause
+                        :initform      nil
+                        :reader        world-mux-interrupted-cause
+                        :documentation "The underlying failure, if available."))
   (:documentation "A world request interrupted without a reply."))
 
 (-> world-mux-reject (symbol string &optional t) nil)

@@ -11,16 +11,17 @@
   (format nil "~A:~D" (world-mux-connection-scope connection)
           (incf (world-mux-connection-operation-counter connection))))
 
-(-> world-mux--interrupt (world-mux-connection world-mux-ticket &key (:possibly-executed-p boolean)) nil)
-(defun world-mux--interrupt (connection ticket &key (possibly-executed-p t))
-  "Report an interrupted request without retrying it."
-  (declare (ignore connection))
+(-> world-mux--interrupt (world-mux-connection world-mux-ticket &key (:possibly-executed-p boolean)
+                                                                  (:cause (option condition))) nil)
+(defun world-mux--interrupt (connection ticket &key (possibly-executed-p t) cause)
+  "Report that a request did not receive a usable reply. Do not retry it."
   (error 'world-mux-interrupted
-         :message             "The world connection closed before replying."
+         :message             "The world request did not receive a usable reply."
          :identifier          (world-mux-ticket-identifier ticket)
          :method              (world-mux-ticket-method ticket)
          :operation-id        (world-mux-ticket-operation-id ticket)
-         :possibly-executed-p possibly-executed-p))
+         :possibly-executed-p possibly-executed-p
+         :cause               (or cause (world-mux-connection-failure connection))))
 
 (-> world-mux--submit-locked (world-mux-connection keyword &key (:fields list) (:route (option world-mux-route)))
     world-mux-ticket)
@@ -52,6 +53,8 @@
     (case (first outcome)
       (:result
        (second outcome))
+      (:invalid-reply
+       (world-mux--interrupt connection ticket :cause (second outcome)))
       (:error
        (let ((failure (second outcome)))
          (world-mux-reject (getf failure :code) (getf failure :message) (getf failure :details)))))))
@@ -120,7 +123,9 @@
       (handler-case
           (world-mux--submit-locked connection ':unsubscribe
                                     :fields (list :subscription-id (world-mux-route-identifier route)))
-        (world-mux-request-error () (world-mux--stop-locked connection ':disconnected))
+          (world-mux-request-error (condition)
+            (world-mux--report-failure "Queuing world unsubscribe" condition)
+            nil)
         (world-mux-interrupted () nil)))))
 
 (-> world-mux--valid-cut-p (world-mux-route t) boolean)
@@ -163,12 +168,12 @@
          (outcome    (multiple-value-bind (key value) (get-properties (rest packet) '(:result :error))
                        (list key value)))
          (ticket     (gethash identifier (world-mux-connection-pending connection))))
-    (unless ticket (world-frame--fail ':syntax))
+    (unless ticket (world-frame--fail ':unexpected-reply))
     (when-let ((route (world-mux-ticket-route ticket)))
       (unless (world-mux-route-close-reason route)
         (when (eq (first outcome) ':result)
           (let ((cut (second outcome)))
-            (unless (world-mux--valid-cut-p route cut) (world-frame--fail ':syntax))
+            (unless (world-mux--valid-cut-p route cut) (world-frame--fail ':invalid-cut))
             (setf (world-mux-route-cut route) cut
                   (world-mux-route-received-cursor route) (getf cut :cursor))
             (world-mux--queue-delivery route (list :prepare cut) size)))))
@@ -189,7 +194,8 @@
          (route  (gethash (getf fields :subscription-id) (world-mux-connection-routes connection)))
          (topic  (getf fields :topic))
          (cursor (getf fields :cursor)))
-    (when (and route (not (world-mux-route-close-reason route)))
+    (unless route (world-frame--fail ':unknown-subscription))
+    (unless (world-mux-route-close-reason route)
       (unless (and (equal (getf fields :epoch) (getf (world-mux-route-cut route) :epoch))
                    (equal (getf fields :channel-id) (world-mux-route-channel-id route))
                    (not (world-mux-route-received-closed-p route))
@@ -210,7 +216,11 @@
                        (and (or (world-mux-route-received-ready-p route)
                                 (eq (getf (world-mux-route-cut route) :status) ':resumed))
                             (> cursor (world-mux-route-received-cursor route))))))
-        (world-frame--fail ':syntax))
+        (when (or (eq topic ':subscription-closed)
+                  (and (eq topic ':subscription-ready)
+                       (not (world-mux-route-received-ready-p route))))
+          (world-mux--forget-client-route route ':protocol-error))
+        (world-frame--fail ':invalid-event-metadata))
       (case topic
         (:subscription-ready
          (setf (world-mux-route-received-ready-p route) t))
@@ -220,30 +230,87 @@
       (world-mux--queue-delivery route packet size)))
   nil)
 
+(-> world-mux--unique-field (list keyword) t)
+(defun world-mux--unique-field (fields name)
+  "Return the value of NAME if it occurs exactly once in decoded FIELDS."
+  (loop with found-p = nil
+        with result = nil
+        for (key value) on fields by #'cddr
+        when (eq key name)
+          do (when found-p (return nil))
+             (setf found-p t result value)
+        finally (return result)))
+
+(-> world-mux--reject-client-reply (world-mux-connection list world-frame-error) null)
+(defun world-mux--reject-client-reply (connection packet condition)
+  "Fail only the pending ticket that can be uniquely identified in a bad reply."
+  (when (eq (first packet) ':reply)
+    (let ((identifier (world-mux--unique-field (rest packet) ':id)))
+      (when-let ((ticket (and (typep identifier '(integer 1 #xffffffffffffffff))
+                             (gethash identifier (world-mux-connection-pending connection)))))
+        (remhash identifier (world-mux-connection-pending connection))
+        (setf (world-mux-ticket-outcome ticket) (list :invalid-reply condition))
+        (world-mux--wake connection))))
+  nil)
+
+(-> world-mux--reject-client-event (world-mux-connection list) null)
+(defun world-mux--reject-client-event (connection packet)
+  "Retire a route if a malformed event invalidates its ready or close barrier."
+  (let* ((fields (rest packet))
+         (topic  (world-mux--unique-field fields ':topic))
+         (route  (and (member topic '(:subscription-ready :subscription-closed))
+                      (gethash (world-mux--unique-field fields ':subscription-id)
+                               (world-mux-connection-routes connection)))))
+    (when (and route (not (world-mux-route-close-reason route))
+               (or (eq topic ':subscription-closed)
+                   (not (world-mux-route-received-ready-p route))))
+      (world-mux--forget-client-route route ':protocol-error)))
+  nil)
+
+(-> world-mux--client-packet (world-mux-connection list integer) null)
+(defun world-mux--client-packet (connection packet size)
+  "Dispatch one complete server packet under the connection mutex."
+  (cond
+    ((world-mux--reply-p packet)
+     (world-mux--client-reply connection packet size))
+    ((world-mux--event-p packet)
+     (world-mux--client-event connection packet size))
+    ((and (world-mux-connection-physical-ready-p connection) (world-mux--extension-p packet))
+     (loop for route being the hash-values of (world-mux-connection-routes connection)
+           when (and (not (world-mux-route-close-reason route))
+                     (world-mux-route-unhandled-event-function route))
+             do (world-mux--queue-delivery route (list :unhandled packet) size)))
+    (t
+     (when (eq (first packet) ':event)
+       (world-mux--reject-client-event connection packet))
+     (world-frame--fail ':invalid-envelope)))
+  nil)
+
 (-> world-mux--client-reader (world-mux-connection) null)
 (defun world-mux--client-reader (connection)
-  "Run the sole client reader for hello, replies, replay and live events."
+  "Read server frames in order and contain protocol errors at complete boundaries."
   (handler-case
       (loop
-        (multiple-value-bind (packet size) (world-frame-read (world-mux-connection-stream connection))
-          (unless packet (return))
-          (with-lock-held ((world-mux-connection-lock connection))
-            (when (world-mux-connection-reason connection) (return))
-            (cond
-              ((world-mux--reply-p packet)
-               (world-mux--client-reply connection packet size))
-              ((world-mux--event-p packet)
-               (world-mux--client-event connection packet size))
-              ((and (world-mux-connection-physical-ready-p connection)
-                    (world-mux--extension-p packet))
-               (loop for route being the hash-values of (world-mux-connection-routes connection)
-                     when (and (not (world-mux-route-close-reason route))
-                               (world-mux-route-unhandled-event-function route))
-                       do (world-mux--queue-delivery route (list :unhandled packet) size)))
-              (t
-               (world-frame--fail ':syntax))))))
-    (world-frame-error () (world-mux--stop connection ':protocol-error))
-    (error () (world-mux--stop connection ':disconnected)))
+        (handler-case
+            (multiple-value-bind (packet size) (world-frame-read (world-mux-connection-stream connection))
+              (unless packet (return))
+              (with-lock-held ((world-mux-connection-lock connection))
+                (when (world-mux-connection-reason connection) (return))
+                (handler-case
+                    (handler-case (world-mux--client-packet connection packet size)
+                      (sb-kernel::control-stack-exhausted (cause)
+                        (world-frame--fail ':dispatch cause)))
+                  (world-frame-error (condition)
+                    (when (world-mux-connection-physical-ready-p connection)
+                      (world-mux--reject-client-reply connection packet condition))
+                    (error condition)))))
+          (world-frame-error (condition)
+            (if (world-mux-connection-physical-ready-p connection)
+                (world-mux--report-failure "Reading a world server frame" condition)
+                (progn
+                  (world-mux--fail-io connection condition :reason ':protocol-error)
+                  (return))))))
+    (error (condition) (world-mux--fail-io connection condition)))
   (world-mux--stop connection ':disconnected))
 
 (-> world-mux--read-stream-prefix (world-mux-route list) list)
@@ -274,16 +341,34 @@
       (remf data :source-reference)))
   data)
 
+(-> world-mux--copy-delivery (list) list)
+(defun world-mux--copy-delivery (packet)
+  "Copy the cons structure of a decoded PACKET for the delivery-error callback."
+  (let* ((copy (cons nil nil))
+         (work (list (cons packet copy))))
+    (flet ((child (value)
+             "Copy one cons and schedule its children."
+             (if (consp value)
+                 (let ((target (cons nil nil)))
+                   (push (cons value target) work)
+                   target)
+                 value)))
+      (loop while work
+            for (source . target) = (pop work)
+            do (setf (car target) (child (first source))
+                     (cdr target) (child (rest source)))))
+    copy))
+
 (-> world-mux--present-delivery (world-mux-route list function) null)
 (defun world-mux--present-delivery (route packet function)
   "Call FUNCTION and report frontend failures with the original PACKET without retiring ROUTE."
-  (let ((original (copy-tree packet)))
+  (let ((original (world-mux--copy-delivery packet)))
     (handler-case (funcall function)
-      (error (condition)
+      ((or error sb-kernel::control-stack-exhausted) (condition)
         (world-mux--report-failure "delivery callback" condition)
         (when-let ((fallback (world-mux-route-delivery-error-function route)))
           (handler-case (funcall fallback route original condition)
-            (error (failure)
+            ((or error sb-kernel::control-stack-exhausted) (failure)
               (world-mux--report-failure "delivery error callback" failure)))))))
   nil)
 
@@ -447,7 +532,8 @@ Call UNHANDLED-EVENT-FUNCTION with unsupported packets or events outside TOPICS.
     (when ticket
       (handler-case (world-mux--ticket-result connection ticket)
         (world-mux-interrupted () nil)
-        (world-mux-request-error () (world-mux--stop connection ':disconnected)))))
+        (world-mux-request-error (condition)
+          (world-mux--report-failure "Unsubscribing a world route" condition)))))
   nil)
 
 
@@ -556,7 +642,8 @@ Call UNHANDLED-EVENT-FUNCTION with unsupported packets or events outside TOPICS.
        (handler-case (world-mux--client-physical connection socket)
          (error (condition)
            (with-lock-held ((world-mux-connection-lock connection))
-             (setf (world-mux-connection-failure connection) condition))))
+             (unless (world-mux-connection-failure connection)
+               (setf (world-mux-connection-failure connection) condition)))))
     (with-lock-held ((world-mux-connection-lock connection))
       (world-mux--release-resumption connection)
       (setf (world-mux-connection-closed-p connection) t

@@ -129,7 +129,7 @@
   (when *world-mux-failure-reporter*
     (handler-case
         (funcall *world-mux-failure-reporter* context condition)
-      (serious-condition ()
+      ((or error sb-kernel::control-stack-exhausted) ()
         nil)))
   nil)
 
@@ -214,6 +214,18 @@
   (with-lock-held ((world-mux-connection-lock connection))
     (world-mux--stop-locked connection reason)))
 
+(-> world-mux--fail-io (world-mux-connection condition &key (:reason keyword)) null)
+(defun world-mux--fail-io (connection condition &key (reason ':disconnected))
+  "Record the original failure and stop a connection whose stream cannot continue."
+  (let ((report-p nil))
+    (with-lock-held ((world-mux-connection-lock connection))
+      (unless (world-mux-connection-reason connection)
+        (setf (world-mux-connection-failure connection) condition
+              report-p t)
+        (world-mux--stop-locked connection reason)))
+    (when report-p (world-mux--report-failure "World transport stopped" condition)))
+  nil)
+
 (-> world-mux--send-terminal-frame (sb-bsd-sockets:socket (vector (unsigned-byte 8))) boolean)
 (defun world-mux--send-terminal-frame (socket frame)
   "Send FRAME on a nonblocking socket until complete or backpressured."
@@ -250,13 +262,22 @@
     (world-mux--stop-locked connection reason)
     sent-p))
 
-(-> world-mux--flush-item (stream world-mux-item) null)
-(defun world-mux--flush-item (stream item)
-  "Prepare, write and flush the FIFO head outside the connection mutex."
-  (let ((prepared (if (world-mux-item-prepare item) (funcall (world-mux-item-prepare item)) item)))
-    (when prepared
-      (write-sequence (world-mux-item-payload prepared) stream)
-      (finish-output stream)))
+(-> world-mux--prepare-item (world-mux-item) (option world-mux-item))
+(defun world-mux--prepare-item (item)
+  "Prepare a queued item without touching the stream. Report and discard failed items."
+  (handler-case
+      (if (world-mux-item-prepare item) (funcall (world-mux-item-prepare item)) item)
+    ((or error sb-kernel::control-stack-exhausted) (condition)
+      (world-mux--report-failure "Preparing world output" condition)
+      nil)))
+
+(-> world-mux--complete-item (world-mux-item) null)
+(defun world-mux--complete-item (item)
+  "Release an output item and report any failure of its completion callback."
+  (when-let ((after (world-mux-item-after item)))
+    (handler-case (funcall after)
+      ((or error sb-kernel::control-stack-exhausted) (condition)
+        (world-mux--report-failure "Completing world output" condition))))
   nil)
 
 (-> world-mux--write-loop (world-mux-connection) null)
@@ -272,12 +293,14 @@
                            (unless (world-mux-connection-reason connection)
                              (first (world-mux-queue-head queue))))
               while item
-              do (world-mux--flush-item stream item)
+              do (when-let ((prepared (world-mux--prepare-item item)))
+                   ;; After a write or flush signals, the bytes sent are not known.
+                   (write-sequence (world-mux-item-payload prepared) stream)
+                   (finish-output stream))
                  (with-lock-held ((world-mux-connection-lock connection))
                    (world-mux--queue-pop queue))
-                 (when-let ((after (world-mux-item-after item)))
-                   (funcall after)))
-      (error () (world-mux--stop connection ':disconnected))))
+                 (world-mux--complete-item item))
+      (error (condition) (world-mux--fail-io connection condition))))
   nil)
 
 (-> world-mux--start-io (world-mux-connection sb-bsd-sockets:socket) null)
@@ -310,8 +333,7 @@
                     (world-mux-connection-stream connection) nil
                     (world-mux-connection-writer connection) nil)))))
     (dolist (item abandoned)
-      (when-let ((after (world-mux-item-after item)))
-        (funcall after))))
+      (world-mux--complete-item item)))
   nil)
 
 (-> world-mux-await-closed (world-mux-connection) null)
@@ -358,7 +380,8 @@
     (unwind-protect
          (when callback
            (handler-case (funcall callback (world-mux-route-close-reason route))
-             (error () nil)))
+             ((or error sb-kernel::control-stack-exhausted) (condition)
+               (world-mux--report-failure "Closing a world route" condition))))
       (with-lock-held ((world-mux-connection-lock connection))
           (setf (world-mux-route-queue route) (make-world-mux-queue)
                 (world-mux-route-cut route) nil)

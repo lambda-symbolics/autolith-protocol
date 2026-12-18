@@ -5,9 +5,6 @@
    #:*application-client-methods*
    #:*application-interaction-kinds*
    #:*application-interaction-topics*
-   #:*world-frame-depth-limit*
-   #:*world-frame-octet-limit*
-   #:*world-frame-value-limit*
    #:*world-mux-failure-reporter*
    #:*world-operation-active-limit*
    #:*world-operation-control-reserve*
@@ -52,11 +49,12 @@
    #:make-world-mux-ticket
    #:world-frame--fail
    #:world-frame--finite-float-p
-   #:world-frame--octet-limit
    #:world-frame-decode
    #:world-frame-encode
    #:world-frame-error
+   #:world-frame-error-cause
    #:world-frame-error-reason
+   #:world-frame-maximum-payload-size
    #:world-frame-rational-p
    #:world-frame-read
    #:world-frame-size
@@ -103,6 +101,7 @@
    #:world-mux-connection-work
    #:world-mux-detach-channel
    #:world-mux-interrupted
+   #:world-mux-interrupted-cause
    #:world-mux-interrupted-identifier
    #:world-mux-interrupted-method
    #:world-mux-interrupted-operation-id

@@ -108,9 +108,7 @@ The third value is true if the reply closes the connection."))
                                                                  *world-mux-channel-methods*
                                                                  *application-client-methods*))
                       :interaction-types *application-interaction-kinds*
-                      :limits            (list :frame-octets (world-frame--octet-limit)
-                                               :frame-values *world-frame-value-limit*
-                                               :frame-depth  *world-frame-depth-limit*)))))))
+                      :limits            (list :frame-octets (world-frame-maximum-payload-size))))))))
 
 (-> world-mux--enqueue-route (world-mux-route list) boolean)
 (defun world-mux--enqueue-route (route items)
@@ -176,8 +174,7 @@ On unexpected physical loss, call UNEXPECTED-LOSS-FUNCTION before ordinary clean
            accepted)
       (unless accepted
         (dolist (item items)
-          (when-let ((after (world-mux-item-after item)))
-            (funcall after)))))))
+          (world-mux--complete-item item))))))
 
 (-> world-mux--retire-locked (world-mux-route keyword &key (:cursor (option integer)) (:data t)) null)
 (defun world-mux--retire-locked (route reason &key cursor data)
@@ -195,7 +192,9 @@ On unexpected physical loss, call UNEXPECTED-LOSS-FUNCTION before ordinary clean
                                          :data   payload))))
           (let* ((small (list :reason reason))
                  (item  (handler-case (encode (if data (append small (list :data data)) small))
-                          (world-frame-error () (encode small)))))
+                          (world-frame-error (condition)
+                            (world-mux--report-failure "Encoding a world route close" condition)
+                            (encode small)))))
             (world-mux--enqueue-output connection (list item)))))
       (world-mux--finish-route-locked route reason)))
   nil)
@@ -222,7 +221,7 @@ On unexpected physical loss, call UNEXPECTED-LOSS-FUNCTION before ordinary clean
                                                         (:operation-id (option string))) boolean)
 (defun world-mux-route-publish (route topic &key cursor data operation-id)
   "Return true if the event is queued, already seen or unrequested.
-Retire ROUTE if the event cannot be encoded."
+Return false if the event cannot be encoded or the route has closed."
   (let* ((connection    (world-mux-route-connection route))
          (prepared-item nil)
          (queued-p      nil))
@@ -232,7 +231,9 @@ Retire ROUTE if the event cannot be encoded."
                  (handler-case
                      (world-mux-route-output-item
                       route (world-mux--route-event route topic :cursor cursor :data data :operation-id operation-id))
-                   (world-frame-error () nil)))
+                   (world-frame-error (condition)
+                     (world-mux--report-failure "Encoding a world event" condition)
+                     nil)))
            (with-lock-held ((world-mux-connection-lock connection))
              (cond
                ((or (world-mux-connection-draining-p connection)
@@ -247,11 +248,9 @@ Retire ROUTE if the event cannot be encoded."
                                   (when (world-mux--enqueue-route route (list item))
                                     (setf queued-p t))))
                       (progn (setf (world-mux-route-cursor route) cursor) t)
-                      (progn
-                        (unless item (world-mux--retire-locked route ':resync-required))
-                        nil)))))))
-      (when (and prepared-item (not queued-p) (world-mux-item-after prepared-item))
-        (funcall (world-mux-item-after prepared-item))))))
+                      nil))))))
+      (when (and prepared-item (not queued-p))
+        (world-mux--complete-item prepared-item)))))
 
 (-> world-mux--server-route-owner (world-mux-route) null)
 (defun world-mux--server-route-owner (route)
@@ -448,15 +447,14 @@ Retire ROUTE if the event cannot be encoded."
                                         (list :result result))))
                               (world-mux-request-error (condition)
                                 (world-mux--error-outcome condition))
-                              (world-frame-error ()
-                                (world-mux--public-error ':frame-limit "The response exceeds the physical frame limits."))
-                              (error (condition)
+                              ((or error sb-kernel::control-stack-exhausted) (condition)
                                 (world-mux--report-failure "request" condition)
                                 (world-mux--public-error ':internal-error "The world request failed.")))))
            (when outcome
              (let* ((item (handler-case
                               (world-mux--output-item (list* :reply :id identifier outcome) after)
-                            (world-frame-error ()
+                            (world-frame-error (condition)
+                              (world-mux--report-failure "Encoding a world reply" condition)
                               (setf outcome (world-mux--public-error ':internal-error
                                                                      "The world response could not be encoded."))
                               (world-mux--output-item (list* :reply :id identifier outcome) after)))))
@@ -571,13 +569,17 @@ Retire ROUTE if the event cannot be encoded."
         ;; On refusal, wait for the writer to flush the response. Do not execute peer requests.
         (if accepted-p
             (loop
-              (multiple-value-bind (packet size) (world-frame-read stream)
-                (unless packet (return))
-                (let ((identifier (world-mux--request-id packet)))
-                  (unless (and identifier (> identifier (world-mux-connection-request-counter connection)))
-                    (world-frame--fail ':syntax))
-                  (setf (world-mux-connection-request-counter connection) identifier)
-                  (world-mux--queue-server-request connection packet :identifier identifier :size size))))
+                (handler-case
+                    (multiple-value-bind (packet size) (world-frame-read stream)
+                      (unless packet (return))
+                      (let ((identifier (world-mux--request-id packet)))
+                        (unless identifier (world-frame--fail ':invalid-request-id))
+                        (unless (> identifier (world-mux-connection-request-counter connection))
+                          (world-frame--fail ':stale-request-id))
+                        (setf (world-mux-connection-request-counter connection) identifier)
+                        (world-mux--queue-server-request connection packet :identifier identifier :size size)))
+                  (world-frame-error (condition)
+                    (world-mux--report-failure "Reading a world client frame" condition))))
             (with-lock-held ((world-mux-connection-lock connection))
               (loop until (world-mux-connection-reason connection) do (world-mux--wait connection)))))))
   nil)
@@ -596,8 +598,9 @@ Retire ROUTE if the event cannot be encoded."
                                   :name "Autolith world request lane")
                      (world-mux-connection-workers connection))))
            (handler-case (world-mux--server-read connection)
-             (world-frame-error () (world-mux--stop connection ':protocol-error))
-             (error () (world-mux--stop connection ':disconnected))))
+             (world-frame-error (condition)
+               (world-mux--fail-io connection condition :reason ':protocol-error))
+             (error (condition) (world-mux--fail-io connection condition))))
       (world-mux--stop connection ':disconnected)
       (unwind-protect
            (progn
