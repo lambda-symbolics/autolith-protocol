@@ -135,7 +135,7 @@
                                                     token))
                    (value                       (read-from-string text)))
               (when (and (floatp value) (world-frame--finite-float-p value)) value)))
-        ((or arithmetic-error reader-error) () nil)))))
+        ((or arithmetic-error reader-error) (cause) (world-frame--fail ':number cause))))))
 
 (-> world-frame--atom (string hash-table) t)
 (defun world-frame--atom (token names)
