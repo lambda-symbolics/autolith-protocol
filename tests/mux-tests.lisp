@@ -226,6 +226,62 @@
          (world-mux-close connection)))))
   nil)
 
+(-> protocol-test-client-retirement () null)
+(defun protocol-test-client-retirement ()
+  "Test that only the matching unsubscribe outcome or shutdown ends wire retirement."
+  (dolist (outcome '(:result :error :invalid-reply :disconnect))
+    (let* ((connection      (make-world-mux-connection :physical-ready-p t))
+           (release-first-p (not (eq outcome ':error)))
+           (closed          nil)
+           (route           (make-world-mux-route :connection connection :identifier "1"
+                                                  :close-function (lambda (reason) (push reason closed))))
+           (terminal        '(:event :subscription-id "1" :epoch "test-epoch" :cursor 0
+                              :topic :subscription-closed :data (:reason :unsubscribed)))
+           (ticket          (with-lock-held ((world-mux-connection-lock connection))
+                              (setf (gethash "1" (world-mux-connection-routes connection)) route)
+                              (world-mux--forget-client-route route ':unsubscribed))))
+      (flet ((dispatch (packet)
+               (with-lock-held ((world-mux-connection-lock connection))
+                 (world-mux--client-packet connection packet 0))))
+        (autolith-protocol/tests::test-assert
+         (and ticket (eq (world-mux-route-close-reason route) ':unsubscribed))
+         "Local retirement stops delivery and submits an unsubscribe.")
+        (when release-first-p
+          (world-mux--delivery-loop route))
+        (let ((other-ticket (world-mux-begin-call connection ':catalogue)))
+          (dispatch (list :reply :id (world-mux-ticket-identifier other-ticket) :result nil)))
+        ;; Deliver the terminal frame while the outgoing unsubscribe and its reply are held.
+        (dispatch terminal)
+        (autolith-protocol/tests::test-assert
+         (handler-case (dispatch (list* :event :subscription-id "2" (cdddr terminal)))
+           (world-frame-error (condition)
+             (eq (world-frame-error-reason condition) ':unknown-subscription)))
+         "A terminal frame for another ID is rejected during retirement.")
+        (let ((identifier (world-mux-ticket-identifier ticket)))
+          (ecase outcome
+            (:result
+             (dispatch (list :reply :id identifier :result '(:status :unsubscribed))))
+            (:error
+             (dispatch (list :reply :id identifier :error '(:code :unavailable :message "Closed"))))
+            (:invalid-reply
+             (let ((packet (list :reply :id identifier :result nil :error nil)))
+               (handler-case (dispatch packet)
+                 (world-frame-error (condition)
+                   (with-lock-held ((world-mux-connection-lock connection))
+                     (world-mux--reject-client-reply connection packet condition))))))
+            (:disconnect
+             (world-mux-begin-close connection))))
+        (autolith-protocol/tests::test-assert
+         (handler-case (dispatch terminal)
+           (world-frame-error (condition)
+             (eq (world-frame-error-reason condition) ':unknown-subscription)))
+         "The retired ID is no longer recognized after its reply or connection shutdown.")
+        (unless release-first-p
+          (world-mux--delivery-loop route))
+        (autolith-protocol/tests::test-assert
+         (equal closed '(:unsubscribed)) "Delivery exits and notifies the frontend once."))))
+  nil)
+
 (-> protocol-test-delivery-recovery () null)
 (defun protocol-test-delivery-recovery ()
   "Test that preparation, ready and event errors preserve delivery bookkeeping and fallback packets."

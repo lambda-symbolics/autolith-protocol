@@ -22,6 +22,7 @@
   method
   operation-id
   route
+  retiring-subscription-id
   outcome)
 
 (defstruct world-mux-route
@@ -111,6 +112,8 @@
   (queries (make-world-mux-queue))
   (pending (make-hash-table))
   (routes (make-hash-table :test 'equal))
+  ;; Client subscription IDs with an unsubscribe reply still pending.
+  (retiring-subscriptions (make-hash-table :test 'equal))
   upload-store
   reason
   draining-p
@@ -197,6 +200,7 @@
   (unless (world-mux-connection-reason connection)
     (setf (world-mux-connection-reason connection) reason
           (world-mux-connection-physical-ready-p connection) nil)
+    (clrhash (world-mux-connection-retiring-subscriptions connection))
     (when (world-mux-connection-server connection)
       (loop for route being the hash-values of (world-mux-connection-routes connection)
             unless (world-mux-route-close-reason route)

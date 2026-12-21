@@ -38,6 +38,7 @@
                  "Preserve the condition from reading an out-of-range float."))
   (autolith-protocol::protocol-test-buffered-writer)
   (autolith-protocol::protocol-test-buffered-delivery)
+  (autolith-protocol::protocol-test-client-retirement)
   (autolith-protocol::protocol-test-delivery-recovery)
   (format t "~&~:D autolith-protocol tests passed.~%" *test-count*)
   nil)
