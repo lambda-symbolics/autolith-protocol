@@ -118,6 +118,8 @@
     (:catalogue () (:revision :topology-revision :offset :limit :status-only-p :details-p :runtime-p) nil (:lane :query))
     (:resolve () (:participant-id :designator :channel-id) nil (:lane :query))
     (:quiesce () (:channels) t)
+    (:child-update (:action :credential) (:channel-id :parent-channel-id :participant-id
+                                          :model :effort :permissions :work-id) nil (:sensitive-p t))
     (:changed (:domains) (:channel-id))
     (:history (:channel-id) (:before :after :through-record-sequence :limit :sources-p) nil (:lane :query))
     (:source-read (:channel-id :source-id :record-cursor) (:before :after :limit) nil

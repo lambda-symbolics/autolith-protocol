@@ -36,6 +36,7 @@
                           (typep (autolith-protocol:world-frame-error-cause condition)
                                  '(or arithmetic-error reader-error)))))
                  "Preserve the condition from reading an out-of-range float."))
+  (autolith-protocol::protocol-test-child-update)
   (autolith-protocol::protocol-test-buffered-writer)
   (autolith-protocol::protocol-test-buffered-delivery)
   (autolith-protocol::protocol-test-client-retirement)

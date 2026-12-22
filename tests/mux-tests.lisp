@@ -45,11 +45,15 @@
 
 (defmethod world-host-dispatch ((host protocol-test-host) method fields
                                 &key connection request-id route handle session)
-  "Return the test catalogue."
-  (declare (ignore fields connection request-id route handle session))
+  "Return the test catalogue or acknowledge a private update without echoing fields."
+  (declare (ignore connection request-id handle session))
   (ecase method
     (:catalogue
-     '(:status :available))))
+     '(:status :available))
+    (:child-update
+     (unless (and (null route) (eq (getf fields :action) ':submit))
+       (world-mux-reject ':invalid-arguments "Invalid test update."))
+     '(:status :pending))))
 
 (-> protocol-test-call-with-server (function) t)
 (defun protocol-test-call-with-server (function)
@@ -81,6 +85,36 @@
       (when connection
         (world-mux-close connection)
         (world-mux-await-closed connection)))))
+
+(-> protocol-test-child-update () null)
+(defun protocol-test-child-update ()
+  "Test private update dispatch without a subscription or credential disclosure."
+  (protocol-test-call-with-server
+   (lambda (endpoint host accepted)
+     (declare (ignore host accepted))
+     (let ((connection (world-mux-connect endpoint))
+           (marker     "synthetic private field"))
+       (unwind-protect
+            (progn
+              (dolist (fields (list '(:action :submit)
+                                    (list :action ':submit :credential marker :operation-id "unknown")))
+                (let ((condition
+                        (handler-case (progn (world-mux-call connection ':child-update :fields fields) nil)
+                          (world-mux-request-error (condition)
+                            condition))))
+                  (autolith-protocol/tests::test-assert
+                   (and condition (eq ':invalid-arguments (world-mux-request-error-code condition))
+                        (not (search marker (princ-to-string condition))))
+                   "An invalid private request does not dispatch or echo its fields.")))
+              (autolith-protocol/tests::test-assert
+               (equal '(:status :pending)
+                      (world-mux-call connection ':child-update
+                                      :fields (list :action ':submit :credential marker
+                                                    :channel-id "child" :parent-channel-id "parent"
+                                                    :participant-id "resident" :effort "medium")))
+               "The private update reaches the host without attaching to a channel."))
+         (world-mux-close connection)))))
+  nil)
 
 (-> protocol-test-buffered-writer () null)
 (defun protocol-test-buffered-writer ()
