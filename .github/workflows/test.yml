@@ -48,9 +48,34 @@ jobs:
           SBCL_BUILDING_RELEASE_FROM=HEAD sh make.sh --prefix="$RUNNER_TEMP/sbcl" --with-sb-thread >build.log 2>&1 || { tail -100 build.log; exit 1; }
           sh install.sh
           test "$("$RUNNER_TEMP/sbcl/bin/sbcl" --version)" = "SBCL $SBCL_VERSION"
+      - name: Install locked dependencies
+        env:
+          HOME: ${{ runner.temp }}/home
+          XDG_CACHE_HOME: ${{ runner.temp }}/cache
+          XDG_CONFIG_HOME: ${{ runner.temp }}/config
+          XDG_DATA_HOME: ${{ runner.temp }}/data
+          XDG_STATE_HOME: ${{ runner.temp }}/state
+        run: |
+          mkdir -p "$HOME" "$XDG_CACHE_HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME"
+          curl --fail --location --show-error --retry 3 \
+            --proto '=https' --tlsv1.2 \
+            --output "$RUNNER_TEMP/quicklisp.lisp" \
+            https://beta.quicklisp.org/quicklisp.lisp
+          "$RUNNER_TEMP/sbcl/bin/sbcl" --noinform --no-userinit --no-sysinit --non-interactive \
+            --load "$RUNNER_TEMP/quicklisp.lisp" \
+            --eval '(quicklisp-quickstart:install :path (merge-pathnames "quicklisp/" (user-homedir-pathname)))'
+          PATH="$RUNNER_TEMP/sbcl/bin:$PATH" ./script/bootstrap
       - name: Load the library and run the test system
+        env:
+          HOME: ${{ runner.temp }}/home
+          XDG_CACHE_HOME: ${{ runner.temp }}/cache
+          XDG_CONFIG_HOME: ${{ runner.temp }}/config
+          XDG_DATA_HOME: ${{ runner.temp }}/data
+          XDG_STATE_HOME: ${{ runner.temp }}/state
+          CL_SOURCE_REGISTRY: '(:source-registry :ignore-inherited-configuration)'
         run: |
           "$RUNNER_TEMP/sbcl/bin/sbcl" --no-userinit --no-sysinit --non-interactive \
+            --load ".qlot/setup.lisp" \
             --eval '(require :asdf)' \
             --eval '(asdf:load-asd (truename "autolith-protocol.asd"))' \
             --eval '(asdf:test-system "autolith-protocol")'
