@@ -134,7 +134,7 @@ optional policy plist. Policies are independent of mutation and table membership
 (defparameter *world-mux-channel-methods*
   '((:submit (:text) (:uploads :steer-p :source :subscription-id :cancel-on-disconnect-p) t)
     (:cancel () (:submission-id :target-operation-id :subscription-id) t
-     (:lane :control :server-control-p t :ledger-control-p t))
+             (:lane :control :server-control-p t :ledger-control-p t))
     (:interrupt-turn (:turn-token :subscription-id) () t (:lane :control :server-control-p t :ledger-control-p t))
     (:cancel-input (:submission-id) (:subscription-id :return-draft-p) t (:lane :control :sensitive-p t))
     (:input-history (:subscription-id) (:start :before :limit))
@@ -149,7 +149,10 @@ optional policy plist. Policies are independent of mutation and table membership
     (:onboarding-record (:lessons :status) (:subscription-id) t)
     (:user-operation (:source) (:status :text :subscription-id) t)
     (:answer-interaction (:interaction-id :revision :action) (:value :subscription-id) t
-     (:lane :control :server-control-p t :ledger-control-p t :sensitive-p t)))
+                         (:lane :control :server-control-p t :ledger-control-p t :sensitive-p t))
+    (:resolve-channel-deletion (:subscription-id) (:target) nil
+                               (:lane :query :input-required-p nil))
+    (:delete-channel (:subscription-id :source :target :channels) () t))
   "Channel method declarations in the same format as *WORLD-MUX-WORLD-METHODS*.")
 
 (defparameter *world-mux-capabilities*
@@ -203,6 +206,71 @@ optional policy plist. Policies are independent of mutation and table membership
              (loop for (key) on (nthcdr 3 packet) by #'cddr never (eq key ':id)))
     (third packet)))
 
+(-> world-mux--distinct-non-empty-strings-p (t) boolean)
+(defun world-mux--distinct-non-empty-strings-p (values)
+  "Return true when VALUES is a nonempty proper list of distinct strings."
+  (and (consp values)
+       (proper-list-p values)
+       (every #'non-empty-string-p values)
+       (= (length values) (length (remove-duplicates values :test #'equal)))))
+
+(-> world-mux--delete-channel-fields-p (list) boolean)
+(defun world-mux--delete-channel-fields-p (fields)
+  "Return true when FIELDS identifies the bound channel and its ordered subtree."
+  (let ((source     (getf fields :source))
+        (target     (getf fields :target))
+        (channels   (getf fields :channels))
+        (channel-id (getf fields :channel-id)))
+    (and (non-empty-string-p source)
+         (non-empty-string-p target)
+         (equal source channel-id)
+         (world-mux--distinct-non-empty-strings-p channels)
+         (equal target (first channels)))))
+
+(-> world-mux--resolve-channel-deletion-result-p (t) boolean)
+(defun world-mux--resolve-channel-deletion-result-p (result)
+  "Return true when RESULT is a channel deletion resolution record."
+  (and (world-mux--record-p result '(:source :target :channels) '(:title))
+       (let ((source   (getf result :source))
+             (target   (getf result :target))
+             (channels (getf result :channels)))
+         (and (non-empty-string-p source)
+              (non-empty-string-p target)
+              (world-mux--distinct-non-empty-strings-p channels)
+              (equal target (first channels))
+              (or (not (get-properties result '(:title)))
+                  (non-empty-string-p (getf result :title)))))))
+
+(-> world-mux--delete-channel-result-p (t) boolean)
+(defun world-mux--delete-channel-result-p (result)
+  "Return true when RESULT acknowledges a completed channel deletion."
+  (and (world-mux--record-p result '(:status :source :target :operation-id) '(:destination))
+       (let ((source (getf result :source))
+             (target (getf result :target)))
+         (and (eq (getf result :status) ':deleted)
+              (non-empty-string-p source)
+              (non-empty-string-p target)
+              (non-empty-string-p (getf result :operation-id))
+              (or (not (get-properties result '(:destination)))
+                  (non-empty-string-p (getf result :destination)))))))
+
+(-> world-mux--deletion-close-data-p (t) boolean)
+(defun world-mux--deletion-close-data-p (data)
+  "Return true when DATA contains exactly one nonempty deletion operation ID."
+  (and (world-mux--record-p data '(:operation-id) nil)
+       (non-empty-string-p (getf data :operation-id))))
+
+(-> world-mux--method-result-p (keyword t) boolean)
+(defun world-mux--method-result-p (method result)
+  "Validate the method-specific result payload for METHOD."
+    (case method
+      (:resolve-channel-deletion
+       (world-mux--resolve-channel-deletion-result-p result))
+      (:delete-channel
+       (world-mux--delete-channel-result-p result))
+      (otherwise
+       t)))
+
 (-> world-mux--request-fields (list) (values keyword list))
 (defun world-mux--request-fields (packet)
   "Validate the request envelope and return the method and argument record."
@@ -225,14 +293,18 @@ optional policy plist. Policies are independent of mutation and table membership
                           optional)))
         (unless (and (world-mux--record-p fields required optional)
                      (or (not (get-properties fields '(:channel-id)))
-                         (and (stringp (getf fields :channel-id))
-                              (plusp (length (getf fields :channel-id)))))
+                         (non-empty-string-p (getf fields :channel-id)))
                      (or (not (get-properties fields '(:subscription-id)))
                          (non-empty-string-p (getf fields :subscription-id)))
                      (or (not (eq method ':interrupt-turn))
                          (let ((token (getf fields :turn-token)))
                            (and (stringp token) (<= 1 (length token) 64))))
-                     (or (not mutation-p) (stringp (getf fields :operation-id))))
+                     (or (not mutation-p) (stringp (getf fields :operation-id)))
+                     (or (not (eq method ':resolve-channel-deletion))
+                         (or (not (get-properties fields '(:target)))
+                             (non-empty-string-p (getf fields :target))))
+                     (or (not (eq method ':delete-channel))
+                         (world-mux--delete-channel-fields-p fields)))
           (world-mux-reject ':invalid-arguments "Invalid world request fields."))))
     (values method fields)))
 

@@ -66,7 +66,9 @@
 (defun world-mux-begin-call (connection method &key channel-id fields route connection-id)
   "Queue a call and return its ticket. Allocate missing mutation IDs in request order."
   (with-lock-held ((world-mux-connection-lock connection))
-    (when (and connection-id (not (equal connection-id (getf (world-mux-connection-hello connection) :connection-id))))
+    (when (and connection-id
+               (not (equal connection-id
+                           (getf (world-mux-connection-hello connection) :connection-id))))
       (world-mux-reject ':unavailable "The physical world connection changed."))
     (let ((arguments (append (when channel-id (list :channel-id channel-id)) fields)))
       (when (and route (not (assoc method *world-mux-world-methods*)))
@@ -74,7 +76,8 @@
                      (or (world-mux-route-ready-p route)
                          (and (world-mux-route-received-ready-p route)
                               (eq (world-mux-route-worker route) sb-thread:*current-thread*)))
-                     (not (world-mux-route-close-reason route)))
+                     (not (world-mux-route-close-reason route))
+                     (not (world-mux-route-received-close-reason route)))
           (world-mux-reject ':unavailable "The channel subscription is unavailable."))
         (unless (get-properties arguments '(:subscription-id))
           (setf arguments (list* :subscription-id (world-mux-route-identifier route) arguments))))
@@ -83,8 +86,9 @@
           ((not (get-properties arguments '(:operation-id)))
            (setf arguments (list* :operation-id (world-mux--next-operation-locked connection) arguments)))
           ((world-mux-connection-resumption connection)
-           (when-let ((counter (world-operation-ledger--counter (getf arguments :operation-id)
-                                                                (world-mux-connection-scope connection))))
+           (when-let ((counter (world-operation-ledger--counter
+                                (getf arguments :operation-id)
+                                (world-mux-connection-scope connection))))
              (setf (world-mux-connection-operation-counter connection)
                    (max counter (world-mux-connection-operation-counter connection)))))))
       (world-mux--submit-locked connection method :fields arguments))))
@@ -185,6 +189,12 @@
                        (list key value)))
          (ticket     (gethash identifier (world-mux-connection-pending connection))))
     (unless ticket (world-frame--fail ':unexpected-reply))
+    (when (and (eq (first outcome) ':result)
+               (not (world-mux--method-result-p (world-mux-ticket-method ticket) (second outcome))))
+      (setf outcome (list :invalid-reply
+                          (make-condition 'world-frame-error
+                                          :reason  ':invalid-result
+                                          :message "Invalid world method result."))))
     (when-let ((route (world-mux-ticket-route ticket)))
       (unless (world-mux-route-close-reason route)
         (when (eq (first outcome) ':result)
@@ -201,6 +211,17 @@
             do (world-mux--wait connection))))
   nil)
 
+(-> world-mux--normalize-close-reason (list) (or keyword list))
+(defun world-mux--normalize-close-reason (data)
+  "Normalize a received subscription close record for synchronous inspection."
+  (let ((reason (getf data :reason)))
+    (cond ((get-properties data '(:data))
+           data)
+          ((keywordp reason)
+           reason)
+          (t
+           ':closed))))
+
 (-> world-mux--client-event (world-mux-connection list integer) null)
 (defun world-mux--client-event (connection packet size)
   "Route one validated event without running frontend code."
@@ -209,13 +230,13 @@
          (route      (gethash identifier (world-mux-connection-routes connection)))
          (topic      (getf fields :topic))
          (cursor     (getf fields :cursor)))
-    (when (gethash identifier (world-mux-connection-retiring-subscriptions connection))
-      (return-from world-mux--client-event nil))
-    (unless (and route (not (world-mux-route-close-reason route)))
-      (world-frame--fail ':unknown-subscription))
-    (unless (and (equal (getf fields :epoch) (getf (world-mux-route-cut route) :epoch))
-                 (equal (getf fields :channel-id) (world-mux-route-channel-id route))
-                 (not (world-mux-route-received-closed-p route))
+      (when (gethash identifier (world-mux-connection-retiring-subscriptions connection))
+        (return-from world-mux--client-event nil))
+      (unless (and route (not (world-mux-route-close-reason route)))
+        (world-frame--fail ':unknown-subscription))
+      (unless (and (equal (getf fields :epoch) (getf (world-mux-route-cut route) :epoch))
+                   (equal (getf fields :channel-id) (world-mux-route-channel-id route))
+                   (not (world-mux-route-received-closed-p route))
                  (case topic
                    (:subscription-ready
                     (and (not (world-mux-route-received-ready-p route))
@@ -228,23 +249,27 @@
                       (and (world-mux-route-received-ready-p route)
                            (world-mux--response-record-p data '(:reason))
                            (world-frame-name-p (getf data :reason))
+                           (or (not (eq (getf data :reason) ':deletion-pending))
+                               (world-mux--deletion-close-data-p (getf data :data)))
                            (>= cursor (world-mux-route-received-cursor route)))))
                    (otherwise
                     (and (or (world-mux-route-received-ready-p route)
                              (eq (getf (world-mux-route-cut route) :status) ':resumed))
                          (> cursor (world-mux-route-received-cursor route))))))
-      (when (or (eq topic ':subscription-closed)
-                (and (eq topic ':subscription-ready)
-                     (not (world-mux-route-received-ready-p route))))
-        (world-mux--forget-client-route route ':protocol-error))
-      (world-frame--fail ':invalid-event-metadata))
-    (case topic
-      (:subscription-ready
-       (setf (world-mux-route-received-ready-p route) t))
-      (:subscription-closed
-       (setf (world-mux-route-received-closed-p route) t)))
-    (setf (world-mux-route-received-cursor route) cursor)
-    (world-mux--queue-delivery route packet size))
+       (when (or (eq topic ':subscription-closed)
+                 (and (eq topic ':subscription-ready)
+                      (not (world-mux-route-received-ready-p route))))
+         (world-mux--forget-client-route route ':protocol-error))
+       (world-frame--fail ':invalid-event-metadata))
+      (case topic
+        (:subscription-ready
+         (setf (world-mux-route-received-ready-p route) t))
+        (:subscription-closed
+         (setf (world-mux-route-received-close-reason route)
+               (world-mux--normalize-close-reason (getf fields :data))
+               (world-mux-route-received-closed-p route) t)))
+      (setf (world-mux-route-received-cursor route) cursor)
+      (world-mux--queue-delivery route packet size))
   nil)
 
 (-> world-mux--unique-field (list keyword) t)
@@ -438,16 +463,9 @@
               (setf (world-mux-route-ready-p route) t)
               (world-mux--wake connection))
              (:subscription-closed
-              (let* ((data   (getf fields :data))
-                     (reason (getf data :reason)))
-                (world-mux--finish-route-locked route
-                                                (cond ((get-properties data '(:data))
-                                                       data)
-                                                      ((keywordp reason)
-                                                       reason)
-                                                      (t
-                                                       ':closed)))))))))))
-  nil)
+              (world-mux--finish-route-locked
+                   route (world-mux-route-received-close-reason route)))))))))
+ nil)
 
 (-> world-mux--delivery-loop (world-mux-route) null)
 (defun world-mux--delivery-loop (route)

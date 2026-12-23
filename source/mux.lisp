@@ -44,6 +44,7 @@
   ready-p
   received-ready-p
   received-closed-p
+  received-close-reason
   (outstanding-frames 0)
   (outstanding-octets 0)
   close-reason

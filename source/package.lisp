@@ -122,6 +122,7 @@
    #:world-mux-route-approves-p
    #:world-mux-route-channel-id
    #:world-mux-route-close-reason
+     #:world-mux-route-received-close-reason
    #:world-mux-route-commit
    #:world-mux-route-connection
    #:world-mux-route-cursor

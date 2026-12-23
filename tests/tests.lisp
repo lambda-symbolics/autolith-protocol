@@ -1,8 +1,79 @@
 (in-package #:autolith-protocol/tests)
 
+(defun protocol-test-channel-deletion-validation ()
+  "Test channel deletion request and result schemas at the protocol boundary."
+  (flet ((valid-request-p (packet)
+           (handler-case
+               (progn (autolith-protocol::world-mux--request-fields packet) t)
+             (autolith-protocol:world-mux-request-error () nil))))
+    (test-assert
+     (valid-request-p
+      '(:resolve-channel-deletion :id 1 :channel-id "source"
+        :subscription-id "subscription" :target "target"))
+     "Resolve accepts a bound subscription and a nonempty target.")
+    (test-assert
+     (valid-request-p
+      '(:resolve-channel-deletion :id 2 :channel-id "source"
+        :subscription-id "subscription" :target "source"))
+     "Resolve accepts the current channel as its target.")
+    (test-assert
+     (not (valid-request-p
+           '(:resolve-channel-deletion :id 3 :channel-id "source"
+             :subscription-id "subscription" :target "")))
+     "Resolve rejects an empty target.")
+    (test-assert
+     (valid-request-p
+      '(:delete-channel :id 4 :channel-id "source" :operation-id "scope:1"
+        :subscription-id "subscription" :source "source" :target "target"
+        :channels ("target" "child")))
+     "Delete accepts the bound source and ordered distinct channels.")
+    (test-assert
+     (valid-request-p
+      '(:delete-channel :id 5 :channel-id "source" :operation-id "scope:2"
+        :subscription-id "subscription" :source "source" :target "source"
+        :channels ("source" "child")))
+     "Delete accepts the current channel as its target.")
+    (dolist (fields '("wrong-source" ("child" "target") ("target" "target")))
+      (let ((request (if (stringp fields)
+                         (list :delete-channel :id 6 :channel-id "source"
+                               :operation-id "scope:1" :subscription-id "subscription"
+                               :source fields :target "target"
+                               :channels '("target" "child"))
+                         (list :delete-channel :id 7 :channel-id "source"
+                               :operation-id "scope:1" :subscription-id "subscription"
+                               :source "source" :target "target" :channels fields))))
+        (test-assert (not (valid-request-p request))
+                     "Delete rejects a mismatched source or channel order.")))
+    (test-assert
+     (autolith-protocol::world-mux--resolve-channel-deletion-result-p
+      '(:source "source" :target "target" :channels ("target" "child") :title "Target"))
+     "Resolve results preserve the exact ordered channel IDs.")
+    (test-assert
+     (autolith-protocol::world-mux--resolve-channel-deletion-result-p
+      '(:source "source" :target "source" :channels ("source" "child")))
+     "Resolve results accept the current channel target.")
+    (test-assert
+     (autolith-protocol::world-mux--delete-channel-result-p
+      '(:status :deleted :source "source" :target "target" :operation-id "scope:1"))
+     "Delete results preserve operation ledger correlation.")
+    (test-assert
+     (autolith-protocol::world-mux--delete-channel-result-p
+      '(:status :deleted :source "source" :target "source" :operation-id "scope:2"))
+     "Delete results accept the current channel target.")))
+
+(dolist (result (list :malformed
+                      '(:source "source" :target "target" :channels)))
+  (test-assert (not (autolith-protocol::world-mux--resolve-channel-deletion-result-p result))
+               "Resolve rejects an atom or odd result record without signaling a type error."))
+(dolist (result (list :malformed
+                      '(:status :deleted :source "source" :target "target" :operation-id)))
+  (test-assert (not (autolith-protocol::world-mux--delete-channel-result-p result))
+               "Delete rejects an atom or odd result record without signaling a type error."))
+
 (defun run-tests ()
   "Run every autolith-protocol regression test."
   (setf *test-count* 0)
+  (protocol-test-channel-deletion-validation)
   (test-assert (handler-case (autolith-protocol:world-frame-decode (make-array 0 :element-type '(unsigned-byte 8)))
                  (autolith-protocol:world-frame-error (condition)
                    (eq ':truncated (autolith-protocol:world-frame-error-reason condition))))
@@ -36,7 +107,10 @@
                           (typep (autolith-protocol:world-frame-error-cause condition)
                                  '(or arithmetic-error reader-error)))))
                  "Preserve the condition from reading an out-of-range float."))
+  (autolith-protocol::protocol-test-close-before-reply)
   (autolith-protocol::protocol-test-child-update)
+  (autolith-protocol::protocol-test-channel-deletion-physical)
+  (autolith-protocol::protocol-test-old-peer-no-destructive-fallback)
   (autolith-protocol::protocol-test-buffered-writer)
   (autolith-protocol::protocol-test-buffered-delivery)
   (autolith-protocol::protocol-test-client-retirement)

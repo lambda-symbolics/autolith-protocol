@@ -88,6 +88,45 @@ Frontends that use =channel-subscription= can specialize
 condition. They can specialize =channel-subscription-unhandled-event= with
 the subscription and packet. Both default methods return =nil=.
 
+* Delete a channel
+
+Resolve a deletion against the actual subscription for the source channel. The
+optional =:target= value is a nonempty target designator. The source channel itself
+is a valid target.
+#+begin_src lisp
+(:resolve-channel-deletion :id 12 :channel-id "source"
+                           :subscription-id "7" :target "target")
+#+end_src
+
+The result has the exact source and target IDs and the ordered IDs of the target
+subtree. The title is optional display metadata.
+
+#+begin_src lisp
+(:source "source" :target "target" :channels ("target" "child") :title "Target")
+#+end_src
+
+Send the result fields to =:delete-channel= with the exact source, target and
+ordered channel list. The client adds the bound =:channel-id= and allocates the
+mutation =:operation-id=.
+
+#+begin_src lisp
+(:delete-channel :id 13 :channel-id "source" :operation-id "scope:1"
+                 :subscription-id "7" :source "source" :target "target"
+                 :channels ("target" "child"))
+#+end_src
+
+The final result is =(:status :deleted :source SOURCE :target TARGET
+:operation-id OP)=, with an optional =:destination= ID. The server may close the
+subscription before the final reply with =:reason :deletion-pending= and
+=:data (:operation-id OP)=. =world-mux-route-received-close-reason= exposes the
+normalized wire record as soon as the reader accepts it. The close callback and
+=world-mux-route-close-reason= receive the same record after ordered delivery.
+Treat this event as a provisional marker and wait for the correlated reply or operation receipt.
+
+An old peer that does not advertise or recognize =:delete-channel= returns an
+unsupported-method error. The client does not substitute =:close= or
+=:quiesce= and does not retry the deletion.
+
 * Host a server
 
 Create a server with =world-mux-server-create=. Pass the host object and

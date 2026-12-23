@@ -12,6 +12,79 @@
             :documentation "The semaphore signaled when producer cleanup completes."))
   (:documentation "A host used to exercise transport delivery and ownership."))
 
+(defclass protocol-deletion-host (protocol-test-host)
+  ((deletion-count       :initform 0 :accessor protocol-deletion-host-deletion-count
+                         :documentation "The number of deletion requests dispatched to the host.")
+   (deletion-operation  :initform nil :accessor protocol-deletion-host-deletion-operation
+                         :documentation "The operation identity dispatched for deletion."))
+  (:documentation "A host that retires a route before acknowledging deletion."))
+
+(defmethod world-host-subscribe ((host protocol-test-host) route fields
+                                 &key channel incarnation epoch cursor)
+  "Publish a world cut for the transport fixtures and retain the route for cleanup."
+  (declare (ignore fields channel incarnation epoch cursor))
+  (setf (protocol-test-host-route host) route)
+  (world-mux-route-commit
+   route '(:status :fresh :epoch "test-epoch" :cursor 0 :snapshot (:state nil)
+           :record-sequence 0)
+   :cleanup-function (lambda (reason)
+                       (declare (ignore reason))
+                       (sb-thread:signal-semaphore (protocol-test-host-cleanup host)))))
+
+(defmethod world-host-dispatch ((host protocol-test-host) method fields
+                                  &key connection request-id route handle session)
+  "Handle the valid child update fixture and reject other operations."
+  (declare (ignore host connection request-id route handle session))
+  (case method
+    (:catalogue
+     (list :status ':available))
+    (:child-update
+     (if (and (eq (getf fields :action) ':submit)
+              (stringp (getf fields :credential))
+              (stringp (getf fields :channel-id))
+              (stringp (getf fields :parent-channel-id))
+              (stringp (getf fields :participant-id))
+              (stringp (getf fields :effort)))
+         (list :status ':pending)
+         (world-mux-reject ':invalid-arguments
+                           "The child update fields are incomplete.")))
+    (otherwise
+     (world-mux-reject ':invalid-arguments
+                       "The protocol test host does not implement this operation."))))
+
+(defmethod world-host-subscribe ((host protocol-deletion-host) route fields
+                                 &key channel incarnation epoch cursor)
+  "Publish a channel cut with the judgments field required by channel routes."
+  (declare (ignore fields channel incarnation epoch cursor))
+  (setf (protocol-test-host-route host) route)
+  (world-mux-route-commit
+   route '(:status :fresh :epoch "test-epoch" :cursor 0 :snapshot (:state nil)
+           :record-sequence 0 :judgments nil)
+   :cleanup-function (lambda (reason)
+                       (declare (ignore reason))
+                       (sb-thread:signal-semaphore (protocol-test-host-cleanup host)))))
+
+(defmethod world-host-dispatch ((host protocol-deletion-host) method fields
+                                &key connection request-id route handle session)
+  "Retire the route before returning a deletion result to the client."
+  (declare (ignore connection request-id handle session))
+  (case method
+      (:resolve-channel-deletion
+       (list :source   (world-mux-route-channel-id route)
+             :target   (or (getf fields :target) "target")
+             :channels (list (or (getf fields :target) "target") "child")
+             :title    "Target"))
+    (:delete-channel
+     (let ((operation-id (getf fields :operation-id)))
+       (incf (protocol-deletion-host-deletion-count host))
+       (setf (protocol-deletion-host-deletion-operation host) operation-id)
+       (world-mux-route-retire route ':deletion-pending
+                               :data (list :operation-id operation-id))
+       (list :status ':deleted :source (getf fields :source)
+             :target (getf fields :target) :operation-id operation-id)))
+    (otherwise
+     (call-next-method))))
+
 (defmethod world-server-operation-ledger ((host protocol-test-host))
   "Return the test operation ledger."
   (protocol-test-host-ledger host))
@@ -28,38 +101,10 @@
   "Open a test session without host state."
   nil)
 
-(defmethod world-host-close-session ((host protocol-test-host) session)
-  "Close the test session."
-  (declare (ignore session))
-  nil)
-
-(defmethod world-host-subscribe ((host protocol-test-host) route fields &key channel incarnation epoch cursor)
-  "Publish the initial cut and register the cleanup notification."
-  (declare (ignore fields channel incarnation epoch cursor))
-  (setf (protocol-test-host-route host) route)
-  (world-mux-route-commit
-   route '(:status :fresh :epoch "test-epoch" :cursor 0 :snapshot (:state nil) :record-sequence 0)
-   :cleanup-function (lambda (reason)
-                       (declare (ignore reason))
-                       (sb-thread:signal-semaphore (protocol-test-host-cleanup host)))))
-
-(defmethod world-host-dispatch ((host protocol-test-host) method fields
-                                &key connection request-id route handle session)
-  "Return the test catalogue or acknowledge a private update without echoing fields."
-  (declare (ignore connection request-id handle session))
-  (ecase method
-    (:catalogue
-     '(:status :available))
-    (:child-update
-     (unless (and (null route) (eq (getf fields :action) ':submit))
-       (world-mux-reject ':invalid-arguments "Invalid test update."))
-     '(:status :pending))))
-
-(-> protocol-test-call-with-server (function) t)
-(defun protocol-test-call-with-server (function)
-  "Call FUNCTION with the endpoint, host and a function that returns the accepted connection."
+(-> protocol-test-call-with-server (function &key (:host t)) t)
+(defun protocol-test-call-with-server (function &key (host (make-instance 'protocol-test-host)))
+  "Call FUNCTION with the endpoint, HOST and a function that returns the accepted connection."
   (let* ((listener   (make-instance 'sb-bsd-sockets:inet-socket :type ':stream :protocol ':tcp))
-         (host       (make-instance 'protocol-test-host))
          (server     (world-mux-server-create host :identity '(:server-id "protocol-test")))
          (accepted   (sb-thread:make-semaphore))
          (connection nil)
@@ -115,6 +160,119 @@
                "The private update reaches the host without attaching to a channel."))
          (world-mux-close connection)))))
   nil)
+
+(-> protocol-test-channel-deletion-physical () null)
+(defun protocol-test-channel-deletion-physical ()
+  "Test current-channel retirement before a correlated deletion reply and ledger settlement."
+  (let ((close-reason   nil)
+        (close-received (sb-thread:make-semaphore))
+        (host           (make-instance 'protocol-deletion-host)))
+    (protocol-test-call-with-server
+     (lambda (endpoint ignored-host accepted)
+       (declare (ignore ignored-host accepted))
+       (let ((connection (world-mux-connect endpoint)))
+         (unwind-protect
+             (multiple-value-bind (route cut)
+                 (world-mux-subscribe connection :channel-id "source" :topics '(:state)
+                                      :fields (list :incarnation "incarnation")
+                                      :close-function
+                                      (lambda (reason)
+                                        (setf close-reason reason)
+                                        (sb-thread:signal-semaphore close-received)))
+               (declare (ignore cut))
+               (let* ((result       (world-mux-call connection ':delete-channel
+                                                    :channel-id "source" :route route
+                                                    :fields (list :source "source" :target "source"
+                                                                  :channels '("source" "child"))))
+                      (operation-id (getf result :operation-id)))
+                 (sb-thread:wait-on-semaphore close-received)
+                 (multiple-value-bind (status outcome)
+                     (world-operation-ledger-status
+                      (protocol-test-host-ledger host) operation-id
+                      :scope (world-mux-connection-scope connection))
+                   (autolith-protocol/tests::test-assert
+                    (and (eq ':settled status)
+                         (equal (getf (getf outcome :result) :operation-id) operation-id))
+                    "The deletion reply settles its operation ledger receipt.")
+                   (autolith-protocol/tests::test-assert
+                    (and (eq ':deletion-pending (getf close-reason :reason))
+                         (equal (getf (getf close-reason :data) :operation-id) operation-id)
+                         (equal close-reason (world-mux-route-close-reason route)))
+                    "The current-channel close callback exposes the correlated deletion marker."))
+                 (autolith-protocol/tests::test-assert
+                  (and (= 1 (protocol-deletion-host-deletion-count host))
+                       (equal operation-id (protocol-deletion-host-deletion-operation host)))
+                  "The host dispatches one current-channel deletion without a destructive fallback.")))
+           (world-mux-close connection))))
+     :host host)
+    nil))
+
+(-> protocol-test-old-peer-no-destructive-fallback () null)
+(defun protocol-test-old-peer-no-destructive-fallback ()
+  "Test that an old peer refusal does not trigger a destructive fallback request."
+  (let* ((listener   (make-instance 'sb-bsd-sockets:inet-socket :type ':stream :protocol ':tcp))
+         (peer-done  (sb-thread:make-semaphore))
+         (owner      nil)
+         (request    nil)
+         (extra      nil)
+         (peer-error nil))
+    (unwind-protect
+         (progn
+           (sb-bsd-sockets:socket-bind listener #(127 0 0 1) 0)
+           (sb-bsd-sockets:socket-listen listener 1)
+           (setf owner
+                 (make-thread
+                  (lambda ()
+                    (handler-case
+                        (let* ((socket (sb-bsd-sockets:socket-accept listener))
+                               (stream (world-mux--socket-stream socket)))
+                          (unwind-protect
+                               (progn
+                                 (world-frame-read stream)
+                                 (world-frame-write
+                                  stream
+                                  '(:reply :id 1 :result
+                                    (:version 2 :server-id "old-peer" :operation-scope "old-scope"
+                                     :operation-counter 0 :methods (:hello :subscribe :unsubscribe)
+                                     :capabilities nil)))
+                                 (setf request (world-frame-read stream))
+                                 (world-frame-write
+                                  stream
+                                  (list :reply :id (getf (rest request) :id)
+                                        :error '(:code :unsupported :message "Unsupported world method.")))
+                                 (loop for packet = (world-frame-read stream)
+                                       while packet do (push packet extra)))
+                            (sb-bsd-sockets:socket-close socket)))
+                      (error (condition) (setf peer-error condition)))
+                    (sb-thread:signal-semaphore peer-done))
+                  :name "Protocol old peer"))
+           (multiple-value-bind (address port) (sb-bsd-sockets:socket-name listener)
+             (declare (ignore address))
+             (let ((connection (world-mux-connect (list :host "127.0.0.1" :port port))))
+               (unwind-protect
+                    (let ((condition
+                            (handler-case
+                                (progn
+                                  (progn
+                                    (world-mux-call
+                                     connection ':delete-channel :channel-id "source"
+                                     :fields                                 (list :subscription-id "1" :source "source"
+                                                                                   :target "target" :channels '("target" "child")))
+                                    nil)
+                                  nil)
+                              (world-mux-request-error (condition) condition))))
+                      (autolith-protocol/tests::test-assert
+                       (and condition (eq ':unsupported (world-mux-request-error-code condition)))
+                       "An old peer refusal is returned without fallback execution.")
+                      (world-mux-close connection))
+                 (world-mux-await-closed connection)))))
+      (sb-bsd-sockets:socket-close listener)
+      (when owner (sb-thread:join-thread owner)))
+    (sb-thread:wait-on-semaphore peer-done)
+    (autolith-protocol/tests::test-assert
+     (and (null peer-error) (eq (first request) ':delete-channel) (null extra))
+     "An old peer receives only the requested method and no destructive fallback.")
+    nil))
 
 (-> protocol-test-buffered-writer () null)
 (defun protocol-test-buffered-writer ()
@@ -259,6 +417,72 @@
          (sb-thread:signal-semaphore resume)
          (world-mux-close connection)))))
   nil)
+
+(-> protocol-test-close-before-reply () null)
+(defun protocol-test-close-before-reply ()
+  "Test a received close reason and a final reply while route delivery is stalled."
+  (let ((entered      (sb-thread:make-semaphore))
+        (resume       (sb-thread:make-semaphore))
+        (closed       (sb-thread:make-semaphore))
+        (close-reason nil)
+        (host         (make-instance 'protocol-test-host)))
+    (protocol-test-call-with-server
+     (lambda (endpoint ignored-host accepted)
+       (declare (ignore ignored-host))
+       (let ((connection (world-mux-connect endpoint)))
+         (unwind-protect
+             (multiple-value-bind (route cut)
+                 (world-mux-subscribe connection :topics '(:state)
+                                      :event-function
+                                      (lambda (packet)
+                                        (when (= 1 (getf (rest packet) :cursor))
+                                          (sb-thread:signal-semaphore entered)
+                                          (sb-thread:wait-on-semaphore resume)))
+                                      :close-function
+                                      (lambda (reason)
+                                        (setf close-reason reason)
+                                        (sb-thread:signal-semaphore closed)))
+               (declare (ignore cut))
+               (world-mux-route-publish (protocol-test-host-route host) ':state
+                                        :cursor 1 :data '(:state :busy))
+               (sb-thread:wait-on-semaphore entered)
+               (let* ((server (funcall accepted))
+                      (ticket (with-lock-held ((world-mux-connection-lock connection))
+                                (let ((identifier (incf (world-mux-connection-request-counter connection))))
+                                  (setf (gethash identifier (world-mux-connection-pending connection))
+                                        (make-world-mux-ticket :identifier identifier :method ':catalogue))))))
+                 (world-mux-route-retire (protocol-test-host-route host) ':deletion-pending
+                                         :data (list :operation-id "close-before-reply"))
+                 (with-lock-held ((world-mux-connection-lock server))
+                     (world-mux--enqueue-output
+                      server (list (world-mux--output-item
+                                    (list :reply  :id (world-mux-ticket-identifier ticket)
+                                          :result '(:status :available))))))
+                 (with-lock-held ((world-mux-connection-lock connection))
+                   (loop until (world-mux-route-received-close-reason route)
+                         do (world-mux--wait connection)))
+                 (autolith-protocol/tests::test-assert
+                  (and (equal (world-mux-route-received-close-reason route)
+                              '(:reason :deletion-pending :data (:operation-id "close-before-reply")))
+                       (null close-reason))
+                  "The reader records the wire close before the stalled callback runs.")
+                 (autolith-protocol/tests::test-assert
+                  (handler-case
+                        (progn (world-mux-begin-call connection ':resolve-channel-deletion :route route) nil)
+                    (world-mux-request-error (condition)
+                      (eq ':unavailable (world-mux-request-error-code condition))))
+                  "A wire-closed route rejects new calls before delivery completes.")
+                 (autolith-protocol/tests::test-assert
+                  (equal '(:status :available) (world-mux--ticket-result connection ticket))
+                  "A final reply is not lost while route delivery is stalled.")
+                 (sb-thread:signal-semaphore resume)
+                 (sb-thread:wait-on-semaphore closed)
+                 (autolith-protocol/tests::test-assert
+                  (equal close-reason (world-mux-route-close-reason route))
+                  "The close callback retains its worker-ordered close reason.")))
+           (world-mux-close connection))))
+     :host host)
+    nil))
 
 (-> protocol-test-client-retirement () null)
 (defun protocol-test-client-retirement ()
