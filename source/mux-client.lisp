@@ -353,34 +353,6 @@
     (error (condition) (world-mux--fail-io connection condition)))
   (world-mux--stop connection ':disconnected))
 
-(-> world-mux--read-stream-prefix (world-mux-route list) list)
-(defun world-mux--read-stream-prefix (route data)
-  "Restore the active prefix in DATA before processing later appends for ROUTE."
-  (when-let ((reference (getf data :source-reference)))
-    (let ((length (getf reference :length))
-          (cursor (getf reference :cursor))
-          (source (getf reference :source-id)))
-      (unless (and (eql 0 (getf data :start)) (eql length (getf data :end)))
-        (world-frame--fail ':syntax))
-      (setf (getf data :text)
-            (with-output-to-string (output)
-              (loop with offset = 0
-                    while (< offset length)
-                    do (let* ((page (world-mux-call (world-mux-route-connection route) ':source-read
-                                                    :channel-id (world-mux-route-channel-id route)
-                                                    :fields     (list :source-id source :record-cursor cursor :after offset)))
-                              (end  (getf page :end))
-                              (text (getf page :text)))
-                         (unless (and (equal source (getf page :source-id)) (equal cursor (getf page :cursor))
-                                      (equal (getf reference :revision) (getf page :revision))
-                                      (eql length (getf page :length)) (eql offset (getf page :start))
-                                      (< offset end) (<= end length) (= (- end offset) (length text)))
-                           (world-frame--fail ':syntax))
-                         (write-string text output)
-                         (setf offset end)))))
-      (remf data :source-reference)))
-  data)
-
 (-> world-mux--copy-delivery (list) list)
 (defun world-mux--copy-delivery (packet)
   "Copy the cons structure of a decoded PACKET for the delivery-error callback."
@@ -422,8 +394,6 @@
          (world-mux--present-delivery
           route packet
           (lambda ()
-            (dolist (stream (getf (getf cut :snapshot) :streams))
-              (setf (getf stream :data) (world-mux--read-stream-prefix route (getf stream :data))))
             (when-let ((prepare (world-mux-route-prepare-function route)))
               (funcall prepare cut))))
          (with-lock-held ((world-mux-connection-lock connection))
@@ -695,7 +665,7 @@ on successive connections. Compare the returned scope with the old one before qu
     (unless (and (stringp host) (typep port '(integer 1 65535)))
       (world-mux-reject ':invalid-arguments "Invalid world endpoint."))
     (let ((connection (make-world-mux-connection :endpoint   (copy-list endpoint)
-                                               :capabilities (adjoin ':transcript-sources capabilities)))
+                                               :capabilities capabilities))
           (socket     nil))
       (unwind-protect
            (with-lock-held ((world-mux-connection-lock connection))

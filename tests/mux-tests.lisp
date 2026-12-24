@@ -563,16 +563,12 @@
                         (error 'simple-error))))
          (cut        '(:epoch "test" :cursor 0 :snapshot (:state nil)))
          (prepare    (list :prepare cut))
-         (invalid-prefix
-           '(:prepare (:epoch "test" :cursor 0
-                       :snapshot (:streams ((:data (:start 1 :end 2 :source-reference (:length 2))))))))
          (ready      (world-mux--route-event route ':subscription-ready :cursor 0))
          (first      (world-mux--route-event route ':state :cursor 1 :data '(:unknown :payload)))
          (second     (world-mux--route-event route ':state :cursor 2 :data '(:state :idle)))
          (unknown    (world-mux--route-event route ':future-topic :cursor 3 :data "raw"))
          (extension  '(:future-form :value "raw")))
     (world-mux--deliver route prepare)
-    (world-mux--deliver route invalid-prefix)
     (world-mux--deliver route ready)
     (world-mux--deliver route first)
     (world-mux--deliver route second)
@@ -583,7 +579,7 @@
           (equal "test" (world-mux-route-epoch route)))
      "Presentation failures preserve readiness and the applied cursor.")
     (autolith-protocol/tests::test-assert
-     (equal (reverse failures) (list prepare invalid-prefix ready first))
+     (equal (reverse failures) (list prepare ready first))
      "Fallback receives each original packet even if fallback itself fails.")
     (autolith-protocol/tests::test-assert
      (and (equal seen (list second)) (null (world-mux-route-close-reason route)))

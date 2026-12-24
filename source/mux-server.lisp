@@ -266,8 +266,6 @@ Return false if the event cannot be encoded or the route has closed."
   (let* ((topics       (world-mux-route-topics route))
          (capabilities (world-mux-connection-capabilities (world-mux-route-connection route)))
          (interactions (intersection topics *application-interaction-topics*)))
-    (when (and (getf fields :sources-p) (not (member ':transcript-sources capabilities)))
-      (world-mux-reject ':permission-denied "Negotiate transcript sources before requesting them."))
     (when (and interactions (not (subsetp *application-interaction-topics* topics)))
       (world-mux-reject ':invalid-arguments "Subscribe to opened, updated and settled interaction topics together."))
     (when (and (getf fields :approves-p) (not (member ':approvals capabilities)))
@@ -299,7 +297,7 @@ Return false if the event cannot be encoded or the route has closed."
                  (or (not (get-properties fields '(:incarnation)))
                      (and channel (non-empty-string-p incarnation)))
                  (every (lambda (flag) (typep (getf fields flag) 'boolean))
-                        '(:evaluates-p :watches-p :approves-p :sources-p)))
+                        '(:evaluates-p :watches-p :approves-p)))
       (world-mux-reject ':invalid-arguments "Invalid subscription fields."))
     (let ((route (make-world-mux-route :connection connection :identifier name :channel-id channel
                                        :topics topics :fields fields :request-id identifier

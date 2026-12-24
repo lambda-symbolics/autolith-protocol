@@ -104,7 +104,7 @@
 
 (defparameter *world-mux-world-methods*
   '((:hello (:versions :capabilities) (:operation-scope :client-pid))
-    (:subscribe (:subscription-id :topics) (:channel-id :epoch :cursor :incarnation :evaluates-p :watches-p :approves-p :sources-p))
+    (:subscribe (:subscription-id :topics) (:channel-id :epoch :cursor :incarnation :evaluates-p :watches-p :approves-p))
     (:unsubscribe (:subscription-id) () nil (:lane :control :server-control-p t :client-control-p t))
     (:operation-status (:operation-id) () nil (:lane :control))
     (:open () (:directory :channel :permission-mode :launch :new-p
@@ -121,9 +121,7 @@
     (:child-update (:action :credential) (:channel-id :parent-channel-id :participant-id
                                           :model :effort :permissions :work-id) nil (:sensitive-p t))
     (:changed (:domains) (:channel-id))
-    (:history (:channel-id) (:before :after :through-record-sequence :limit :sources-p) nil (:lane :query))
-    (:source-read (:channel-id :source-id :record-cursor) (:before :after :limit) nil
-     (:lane :query :sensitive-p t))
+    (:history (:channel-id) (:before :after :through-record-sequence :limit) nil (:lane :query))
     (:wake-channel (:channel-id) ())
     (:person-unread () ())
     (:stop () () t (:lane :control :server-control-p t :ledger-control-p t)))
@@ -156,7 +154,7 @@ optional policy plist. Policies are independent of mutation and table membership
   "Channel method declarations in the same format as *WORLD-MUX-WORLD-METHODS*.")
 
 (defparameter *world-mux-capabilities*
-  '(:approvals :debugger :evaluation :transcript-sources)
+  '(:approvals :debugger :evaluation)
   "Optional capabilities negotiated in hello.")
 
 (-> world-mux--method-row (keyword) list)
