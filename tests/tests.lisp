@@ -61,6 +61,37 @@
       '(:status :deleted :source "source" :target "source" :operation-id "scope:2"))
      "Delete results accept the current channel target.")))
 
+(defun protocol-test-image-content-schema ()
+  "Test the image-content query declaration and request boundary."
+  (test-assert
+   (equal (autolith-protocol::world-mux--method-row ':image-content)
+          '(:image-content (:image-id) (:offset :limit) nil
+            (:lane :query :input-required-p nil)))
+   "Image content declares its exact query schema and no required input subscription.")
+  (test-assert
+   (eq (autolith-protocol::world-mux--method-policy ':image-content ':lane)
+       ':query)
+   "Image content uses the query lane.")
+  (test-assert
+   (not (autolith-protocol::world-mux--method-policy ':image-content ':input-required-p))
+   "Image content does not require an input subscription.")
+  (test-assert
+   (handler-case
+       (progn
+         (autolith-protocol::world-mux--request-fields
+          '(:image-content :id 1 :channel-id "channel" :image-id "artifact" :offset 0 :limit 64))
+         t)
+     (autolith-protocol:world-mux-request-error () nil))
+   "Image content accepts its required ID and optional paging fields.")
+  (test-assert
+   (handler-case
+       (progn
+         (autolith-protocol::world-mux--request-fields
+          '(:image-content :id 2 :channel-id "channel" :offset 0))
+         nil)
+     (autolith-protocol:world-mux-request-error () t))
+   "Image content rejects a request without image-id."))
+
 (dolist (result (list :malformed
                       '(:source "source" :target "target" :channels)))
   (test-assert (not (autolith-protocol::world-mux--resolve-channel-deletion-result-p result))
@@ -74,6 +105,7 @@
   "Run every autolith-protocol regression test."
   (setf *test-count* 0)
   (protocol-test-channel-deletion-validation)
+  (protocol-test-image-content-schema)
   (test-assert (handler-case (autolith-protocol:world-frame-decode (make-array 0 :element-type '(unsigned-byte 8)))
                  (autolith-protocol:world-frame-error (condition)
                    (eq ':truncated (autolith-protocol:world-frame-error-reason condition))))
