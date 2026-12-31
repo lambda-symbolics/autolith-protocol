@@ -205,14 +205,18 @@ Do not call this from a presentation callback for SUBSCRIPTION."
 
 (-> channel-subscription-submit
     (channel-subscription string &key (:steer-p boolean) (:source (option keyword))
+                                      (:before-submission-id (option string))
                                       (:uploads list) (:connection-id (option string))
                                       (:await-function (option function))) list)
-(defun channel-subscription-submit (subscription text &key steer-p source uploads connection-id await-function)
+(defun channel-subscription-submit (subscription text &key steer-p source before-submission-id uploads
+                                                           connection-id await-function)
   "Submit TEXT and UPLOADS with optional SOURCE. If supplied, require the physical connection named by CONNECTION-ID.
+To queue the input ahead of another queued submission, pass the ID of that submission as BEFORE-SUBMISSION-ID.
 To handle interactions before admission, pass AWAIT-FUNCTION. It receives SUBSCRIPTION and the ticket
 and must return the reply."
   (let ((fields (append (list :text text :steer-p steer-p)
                         (when source (list :source source))
+                        (when before-submission-id (list :before-submission-id before-submission-id))
                         (when uploads (list :uploads uploads)))))
     (if (or connection-id await-function)
         (let* ((connection (channel-subscription-connection subscription))

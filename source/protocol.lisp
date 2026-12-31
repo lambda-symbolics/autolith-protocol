@@ -128,7 +128,7 @@ Rows contain the method, required fields, optional fields, mutation flag and an
 optional policy plist. Policies are independent of mutation and table membership.")
 
 (defparameter *world-mux-channel-methods*
-  '((:submit (:text) (:uploads :steer-p :source :subscription-id :cancel-on-disconnect-p) t)
+  '((:submit (:text) (:uploads :steer-p :source :before-submission-id :subscription-id :cancel-on-disconnect-p) t)
     (:cancel () (:submission-id :target-operation-id :subscription-id) t
              (:lane :control :server-control-p t :ledger-control-p t))
     (:interrupt-turn (:turn-token :subscription-id) () t (:lane :control :server-control-p t :ledger-control-p t))

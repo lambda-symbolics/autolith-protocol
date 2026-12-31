@@ -123,6 +123,11 @@
       (test-assert (equal (nth-value 1 (autolith-protocol::world-mux--request-fields packet))
                           (nthcdr 3 packet))
                    "Clients can submit uploads with or without a file kind.")))
+  (let ((packet '(:submit :id 1 :channel-id "channel" :operation-id "scope:1" :text "edited"
+                          :source :queue :before-submission-id "newer")))
+    (test-assert (equal (nth-value 1 (autolith-protocol::world-mux--request-fields packet))
+                        (nthcdr 3 packet))
+                 "Clients can queue input ahead of another submission."))
   (protocol-test-status-model-context)
   (test-assert (handler-case (autolith-protocol:world-frame-decode (make-array 0 :element-type '(unsigned-byte 8)))
                  (autolith-protocol:world-frame-error (condition)
